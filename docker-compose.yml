@@ -6,7 +6,6 @@ services:
     container_name: dns-vpn-gateway
     network_mode: host
     privileged: true
-    entrypoint: ["python", "main.py"]
     environment:
       - DNS_PORT=5353
       - WEB_PORT=3001

@@ -70,6 +70,49 @@ class RouteManager:
                     self.active_ips.discard(ip)
             print(f"[ROUTE] Синхронизация: {len(self.active_ips)} маршрутов")
 
+    def disable_full_tunnel(self):
+        """Отключить full-tunnel правила wg-quick.
+
+        Современный wg-quick при AllowedIPs=0.0.0.0/0 добавляет правила:
+          3998: from all lookup main suppress_prefixlength 0
+          3999: not from all fwmark 0xca6c lookup 51820
+        Из-за них ВЕСЬ трафик уходит через VPN. Здесь удаляем их
+        и очищаем таблицу 51820, оставляя только точечные маршруты.
+        """
+        print("[ROUTE] Отключение full-tunnel правил wg-quick...")
+        removed = 0
+        try:
+            result = subprocess.run(
+                ["/usr/sbin/ip", "rule", "show"],
+                capture_output=True, text=True, timeout=10
+            )
+            if result.returncode == 0:
+                for line in result.stdout.splitlines():
+                    line = line.strip()
+                    if not line:
+                        continue
+                    # Full-tunnel правила wg-quick (таблица 51820) и анти-loop
+                    # suppress_prefixlength 0 (lookup main)
+                    if (
+                        "lookup 51820" in line or "table 51820" in line
+                        or "suppress_prefixlength" in line and "lookup main" in line
+                    ):
+                        parts = line.split(":", 1)
+                        if parts and parts[0].strip().isdigit():
+                            prio = parts[0].strip()
+                            if self._run_cmd(["/usr/sbin/ip", "rule", "del", "priority", prio], check=False):
+                                removed += 1
+                                print(f"[ROUTE] Удалено full-tunnel правило: {line}")
+            else:
+                print(f"[ROUTE] Ошибка чтения ip rule: {result.stderr.strip()}")
+        except Exception as e:
+            print(f"[ROUTE] Ошибка отключения full-tunnel: {e}")
+        # Очищаем таблицу wg-quick
+        self._run_cmd(["/usr/sbin/ip", "route", "flush", "table", "51820"], check=False)
+        # Убираем случайный default-маршрут через wg0 из main table
+        self._run_cmd(["/usr/sbin/ip", "route", "del", "default", "dev", VPN_INTERFACE], check=False)
+        print(f"[ROUTE] Full-tunnel отключён (удалено правил: {removed})")
+
     def get_active_routes(self) -> list:
         with self._lock:
             return sorted(list(self.active_ips))

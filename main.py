@@ -86,6 +86,10 @@ def main():
     # НЕ удаляем старые маршруты — только синхронизируем известные
     # cleanup_old_routes(VPN_INTERFACE) - убрано
 
+    # Отключаем full-tunnel правила wg-quick (3998/3999 -> таблица 51820),
+    # из-за которых ВЕСЬ трафик уходит в VPN
+    rm.disable_full_tunnel()
+
     rm.setup_policy_routing()
 
     wg_up = False

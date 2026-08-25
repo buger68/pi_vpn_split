@@ -17,6 +17,8 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY . .
 
+RUN chmod +x /app/entrypoint.sh
+
 EXPOSE 53/udp 5353/udp 3001/tcp 3000/tcp
 
 ENTRYPOINT ["/app/entrypoint.sh"]
