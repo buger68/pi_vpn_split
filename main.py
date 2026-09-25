@@ -3,21 +3,23 @@
 DNS-VPN Gateway
 Шлюз-прокси + DNS-сервер с веб-интерфейсом.
 Перехватывает DNS-запросы для указанных доменов,
-резолвит их IP и направляет трафик через VPN (wg0) 
-используя ipset + policy routing.
+резолвит их IP и направляет трафик через туннель (WireGuard `wg0` ИЛИ AmneziaWG `awg1`)
+используя ipset + policy routing. Upstream переключается в веб-интерфейсе.
 """
 
+import json
+import os
 import threading
 import sys
 import signal
-import subprocess
 import time
 
-from config import DNS_PORT, WEB_PORT, WEB_HOST, VPN_INTERFACE
+from config import (DNS_PORT, WEB_PORT, WEB_HOST, VPN_INTERFACE, VPN_UPSTREAMS,
+                    UPSTREAM_STATE_FILE)
 from domain_store import DomainStore
 from route_manager import RouteManager
 from dns_server import DNSServer
-from wg_manager import WireGuardManager
+from wg_manager import WireGuardManager, available_upstreams, detect_tool
 from web_ui import app as web_app
 import web_ui
 
@@ -31,44 +33,41 @@ def signal_handler(signum, frame):
     sys.exit(0)
 
 
-def setup_nft_rules(vpn_iface):
-    """Настроить nftables: MASQUERADE + FORWARD для VPN"""
-    subprocess.run(["nft", "add", "table", "ip", "nat"], capture_output=True, timeout=5)
-    subprocess.run(
-        ["nft", "add", "chain", "ip", "nat", "postrouting",
-         "{ type nat hook postrouting priority srcnat ; policy accept ; }"],
-        capture_output=True, timeout=5
-    )
-    subprocess.run(
-        ["nft", "add", "rule", "ip", "nat", "postrouting", "oifname", vpn_iface, "masquerade"],
-        capture_output=True, timeout=5
-    )
-    subprocess.run(["nft", "add", "table", "ip", "filter"], capture_output=True, timeout=5)
-    subprocess.run(
-        ["nft", "add", "chain", "ip", "filter", "forward",
-         "{ type filter hook forward priority filter ; policy accept ; }"],
-        capture_output=True, timeout=5
-    )
-    subprocess.run(
-        ["nft", "add", "rule", "ip", "filter", "forward", "iifname", vpn_iface, "accept"],
-        capture_output=True, timeout=5
-    )
-    subprocess.run(
-        ["nft", "add", "rule", "ip", "filter", "forward", "oifname", vpn_iface, "accept"],
-        capture_output=True, timeout=5
-    )
-    print(f"[MAIN] NAT и FORWARD для {vpn_iface} настроены")
+# ------------------------- выбор upstream (сохраняется между запусками) -------------------------
+
+def load_state() -> dict:
+    try:
+        with open(UPSTREAM_STATE_FILE, "r") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def save_state(**kw):
+    state = load_state()
+    state.update(kw)
+    try:
+        d = os.path.dirname(UPSTREAM_STATE_FILE)
+        if d:
+            os.makedirs(d, exist_ok=True)
+        with open(UPSTREAM_STATE_FILE, "w") as f:
+            json.dump(state, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        print(f"[MAIN] Не смог сохранить состояние upstream: {e}")
 
 
 def main():
     print("=" * 50)
     print("   DNS-VPN Gateway")
-    print("   Шлюз + DNS + VPN маршрутизация через WireGuard")
+    print("   Шлюз + DNS + VPN маршрутизация (WireGuard / AmneziaWG)")
     print("=" * 50)
 
+    state = load_state()
+    current_iface = state.get("interface") or VPN_INTERFACE
+
     store = DomainStore()
-    rm = RouteManager()
-    wg = WireGuardManager(interface=VPN_INTERFACE)
+    rm = RouteManager(interface=current_iface)
+    wg = WireGuardManager(interface=current_iface)
 
     dns = DNSServer(store, rm)
     web_ui.domain_store = store
@@ -76,17 +75,48 @@ def main():
     web_ui.wg_manager = wg
     web_ui.dns_server = dns
 
+    def switch_upstream(iface: str) -> dict:
+        """Переключить upstream на другой туннель (вызывается из веб-интерфейса)."""
+        iface = (iface or "").strip()
+        if not iface:
+            return {"error": "Не указан интерфейс"}
+        if iface not in VPN_UPSTREAMS:
+            return {"error": f"Интерфейс {iface} не разрешён "
+                             f"(VPN_UPSTREAMS: {', '.join(VPN_UPSTREAMS)})"}
+        new_mgr = WireGuardManager(interface=iface)
+        if not new_mgr.has_config():
+            return {"error": f"Нет конфига {new_mgr.config_path}"}
+        started = False
+        if not new_mgr.get_status()["up"]:
+            ok, msg = new_mgr.start()
+            started = ok
+            print(f"[MAIN] Запуск {iface}: {msg}")
+            if not ok:
+                return {"error": msg}
+        # quick-инструмент при AllowedIPs=0.0.0.0/0 ставит full-tunnel правила (3998/3999,
+        # для IPv6 — 32764/32765) + таблицу 51820 — снимаем, чтобы split не сломался
+        rm.disable_full_tunnel()
+        report = rm.switch_interface(iface)
+        save_state(interface=iface)
+        web_ui.wg_manager = new_mgr
+        web_ui.current_upstream = iface
+        report.update({"info": f"upstream = {iface} ({new_mgr.tool_label})", "started": started})
+        print(f"[MAIN] Переключение upstream: {report}")
+        return report
+
+    web_ui.switch_upstream = switch_upstream
+    web_ui.get_upstreams = lambda: available_upstreams(VPN_UPSTREAMS)
+    web_ui.current_upstream = current_iface
+
     signal.signal(signal.SIGINT, signal_handler)
     signal.signal(signal.SIGTERM, signal_handler)
 
     print(f"[MAIN] DNS-сервер на :{DNS_PORT}")
     print(f"[MAIN] Веб-интерфейс на http://{WEB_HOST}:{WEB_PORT}")
-    print(f"[MAIN] VPN интерфейс: {VPN_INTERFACE}")
+    print(f"[MAIN] Доступные upstream: {', '.join(VPN_UPSTREAMS)}")
+    print(f"[MAIN] VPN интерфейс: {current_iface} (тип: {detect_tool(current_iface)})")
 
-    # НЕ удаляем старые маршруты — только синхронизируем известные
-    # cleanup_old_routes(VPN_INTERFACE) - убрано
-
-    # Отключаем full-tunnel правила wg-quick (3998/3999 -> таблица 51820),
+    # Отключаем full-tunnel правила quick-инструмента (3998/3999 -> таблица 51820),
     # из-за которых ВЕСЬ трафик уходит в VPN
     rm.disable_full_tunnel()
 
@@ -94,18 +124,18 @@ def main():
 
     wg_up = False
     if wg.has_config():
-        print(f"[MAIN] Конфиг WireGuard найден: {wg.config_path}")
+        print(f"[MAIN] Конфиг {wg.tool_label} найден: {wg.config_path}")
         wg_status = wg.get_status()
         if wg_status["up"]:
             wg_up = True
-            print(f"[MAIN] WireGuard {VPN_INTERFACE} активен")
+            print(f"[MAIN] {wg.tool_label} {current_iface} активен")
         else:
-            print(f"[MAIN] WireGuard {VPN_INTERFACE} не запущен")
+            print(f"[MAIN] {wg.tool_label} {current_iface} не запущен")
     else:
-        print(f"[MAIN] Конфиг WireGuard не найден ({wg.config_path})")
+        print(f"[MAIN] Конфиг не найден ({wg.config_path})")
 
     if wg_up:
-        setup_nft_rules(VPN_INTERFACE)
+        rm.setup_nft(current_iface)
 
     # Синхронизируем сохранённые IP при старте (только добавляем, не удаляем)
     managed_ips = set()

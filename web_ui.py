@@ -18,6 +18,46 @@ wg_manager: WireGuardManager = None
 dns_server: 'DNSServer' = None
 
 
+# ===== split-режим после подъёма/перезапуска туннеля =====
+
+def _restore_routes_background():
+    """Фон: вернуть per-IP маршруты (они гибнут вместе с интерфейсом при `awg-quick down`)
+    и перерезолвить управляемые домены."""
+    try:
+        if domain_store is not None and route_manager is not None:
+            # интерфейс пересоздан → в ядре маршрутов нет, а в памяти они «есть»
+            route_manager.resync_active_routes()
+            ips = set()
+            for d in domain_store.list_domains():
+                ips.update(domain_store.get_domain_ips(d))
+            if ips:
+                route_manager.sync_routes(ips, skip_deletes=True)
+                print(f"[WEB] Маршруты восстановлены: {len(ips)} IP")
+    except Exception as e:
+        print(f"[WEB] Ошибка восстановления маршрутов: {e}")
+    if dns_server is not None:
+        try:
+            dns_server._refresh_all_managed()
+        except Exception as e:
+            print(f"[WEB] Ошибка ре-резолвинга: {e}")
+
+
+def _restore_split_state(reason: str = ""):
+    """Вернуть split-режим после start/restart туннеля.
+
+    `awg-quick up` с `AllowedIPs = 0.0.0.0/0` (так выглядят конфиги Amnezia) ставит
+    full-tunnel правила 3998/3999 (и 32764/32765 для IPv6) + таблицу 51820 —
+    тогда ВЕСЬ трафик малинки уходит в VPN. Плюс `awg-quick down` удаляет интерфейс,
+    а с ним — default таблицы 100 и все per-IP маршруты. Здесь всё это возвращаем.
+    """
+    if route_manager is None:
+        return
+    route_manager.disable_full_tunnel()
+    route_manager.setup_policy_routing()
+    print(f"[WEB] Split-режим восстановлен ({reason})" if reason else "[WEB] Split-режим восстановлен")
+    threading.Thread(target=_restore_routes_background, daemon=True).start()
+
+
 @app.route("/")
 def index():
     domains = domain_store.list_domains()
@@ -177,6 +217,7 @@ def api_wg_start():
         return jsonify({"error": "WG Manager не инициализирован"}), 500
     success, message = wg_manager.start()
     if success:
+        _restore_split_state("wg/start")
         return jsonify({"status": "ok", "message": message})
     return jsonify({"error": message}), 500
 
@@ -197,6 +238,7 @@ def api_wg_restart():
         return jsonify({"error": "WG Manager не инициализирован"}), 500
     success, message = wg_manager.restart()
     if success:
+        _restore_split_state("wg/restart")
         return jsonify({"status": "ok", "message": message})
     return jsonify({"error": message}), 500
 
@@ -209,7 +251,10 @@ def api_status():
     return jsonify({
         "domains_count": len(domain_store.list_domains()),
         "routes_count": len(route_manager.get_active_routes()),
-        "vpn_interface": VPN_INTERFACE,
+        "vpn_interface": wg_status.get("interface") or _web_state("current_upstream") or VPN_INTERFACE,
+        "upstream": _web_state("current_upstream"),
+        "vpn_tool": wg_status.get("tool", ""),
+        "vpn_tool_label": wg_status.get("tool_label", ""),
         "wg_up": wg_status.get("up", False),
         "wg_has_config": wg_status.get("has_config", False),
         "wg_default_via_wg": wg_status.get("default_via_wg", False)
@@ -375,6 +420,61 @@ def api_remove_preset(preset_id):
             removed.append(domain)
     
     return jsonify({"status": "ok", "preset": preset_id, "name": preset["name"], "removed": len(removed)})
+
+
+# ===== API: Upstream (WireGuard / AmneziaWG) =====
+# Текущий upstream и функции переключения выставляет main.py:
+#   web_ui.get_upstreams, web_ui.switch_upstream, web_ui.current_upstream
+
+def _web_state(key, default=None):
+    return globals().get(key, default)
+
+
+@app.route("/api/vpn/upstreams", methods=["GET"])
+def api_vpn_upstreams():
+    """Список доступных туннелей: wg0 (WireGuard), awg1 (AmneziaWG) и т.п."""
+    get_up = _web_state("get_upstreams")
+    items = get_up() if get_up else []
+    return jsonify({
+        "current": _web_state("current_upstream"),
+        "upstreams": items,
+    })
+
+
+@app.route("/api/vpn/switch", methods=["POST"])
+def api_vpn_switch():
+    """Переключить upstream. Тело: {"interface": "awg1"} (или {"upstream": "awg1"})."""
+    data = request.get_json(silent=True) or {}
+    iface = (data.get("interface") or data.get("upstream") or "").strip()
+    if not iface:
+        return jsonify({"error": "Поле 'interface' обязательно"}), 400
+    switch_fn = _web_state("switch_upstream")
+    if switch_fn is None:
+        return jsonify({"error": "Переключение недоступно"}), 500
+    result = switch_fn(iface)
+    if isinstance(result, dict) and result.get("error"):
+        return jsonify(result), 400
+    return jsonify({"status": "ok", **(result or {})})
+
+
+@app.route("/api/vpn/<string:action>", methods=["POST"])
+def api_vpn_action(action):
+    """start / stop / restart текущего туннеля."""
+    if wg_manager is None:
+        return jsonify({"error": "Менеджер недоступен"}), 500
+    if action == "start":
+        ok, msg = wg_manager.start()
+    elif action == "stop":
+        ok, msg = wg_manager.stop()
+    elif action == "restart":
+        ok, msg = wg_manager.restart()
+    else:
+        return jsonify({"error": "Неизвестное действие"}), 404
+    if ok and action in ("start", "restart"):
+        # awg-quick мог включить полный туннель и снести per-IP маршруты — возвращаем split
+        _restore_split_state(f"vpn/{action}")
+    return jsonify({"status": "ok" if ok else "error", "message": msg,
+                    "interface": wg_manager.interface, "tool": wg_manager.tool})
 
 
 def run_web_server():
