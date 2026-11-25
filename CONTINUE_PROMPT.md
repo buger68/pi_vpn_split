@@ -1,5 +1,261 @@
 # CONTINUE_PROMPT — pi_vpn_split (DNS-based VPN split tunnelling)
 
+## Обновление 25.11.2026: ✅ «VPN не работает» = DoH молча падал в UDP (dnspython 2.9 без extra `[doh]`)
+
+**Симптом:** «что-то VPN на малинке не работает».
+**Что реально было:** туннель здоров (`xray-vless-tun` active, `vpn0` up, exit 13 МБ/с ≈ прямая скорость,
+~900 маршрутов, youtube/chatgpt/tiktok/telegram/whatsapp — 200). Сломан был **DoH в шлюзе**: в логах
+10 000+ строк `[DNS] DoH ошибка, fallback к UDP: DNS-over-HTTP3 is not available.`
+Причина: dnspython **2.9.2** вынес DoH в опциональные зависимости (`httpx2`, `httpcore2`, `h2`), а в
+`requirements.txt` стояло `dnspython>=2.4.0` без extra → `dns.query.https()` всегда падал, DNS уходил
+незашифрованным UDP на 9.9.9.9, и провайдер подменял ответы (`deb.debian.org` → `178.67.251.199`,
+`SSL certificate verify failed` — на этом же падала и `docker compose build`).
+
+**Фикс (репо + каталог деплоя на Pi `/home/buger68/dns_vpn_gateway`):**
+- `requirements.txt` → `dnspython[doh]>=2.4.0` (было `dnspython>=2.3` + лишний `httpx`)
+- `Dockerfile` → apt переведён на `https://deb.debian.org` (порт 80 режется провайдером)
+- на Pi: `docker compose build && docker compose up -d`
+
+**Проверка:** DoH-ошибок в логах 0, DoH-проба в контейнере отдаёт A-записи, `dig @192.168.0.99` чистый,
+`https://deb.debian.org/debian/dists/trixie/InRelease` — 200, домены через `vpn0` — 200.
+
+**Осталось (по желанию):** `instagram.com`, `discord.com`, `rutracker.org` не входят в 71 управляемый домен
+→ идут напрямую и не открываются. Добавляются через UI http://192.168.0.99:3001 (`POST /api/domains`).
+
+## Обновление 24.10.2026: телефоны — та же блокировка `chrome`, фикс теперь на сервере
+
+Жалоба «влес не работает с телефонов» (VDS `177.3.221.161`, 3x-ui). Проверка ядром Xray с малинки
+на клиентах `Аленушка`/`артем`/`варя`: `fp=chrome` → 000 ×3, `fp=firefox` → 200 ×3. То есть ровно
+та же причина, что 23.10 (DPI режет REALITY-ClientHello с chrome на :443), только теперь она приходила
+из подписки. Исправлено на сервере: `realitySettings.settings.fingerprint` → `firefox`, подписки отдают
+`fp=firefox`. Малинку не трогали (`xray-vless-tun` active, `vpn0` → exit IP `177.3.221.161`).
+Детали — `../x3ui-vds/CONTINUE_PROMPT.md`.
+
+## Обновление 23.10.2026 (утро): ✅ РЕШЕНО — «VPN сломался» = блокировка REALITY с отпечатком `chrome` на :443
+
+**Симптом:** с 23.10 весь туннель перестал работать (`youtube`/`telegram`/`exit IP` = 000), хотя
+`xray-vless-tun` active, `vpn0` up, 2599 маршрутов на месте. Сервер Берлин жив (`x-ui` active, :443 LISTEN,
+`openssl s_client` отдаёт сертификат `*.jsdelivr.net`), с самого сервера self-тест через `127.0.0.1`/`177.3.221.161:443`
+даёт 200 — т.е. ключи, shortId, uuid, flow на сервере корректны (сверено с `/root/x-ui.db.bak.pypi`: `stream_settings` SAME).
+
+**Диагноз (tcpdump с двух сторон):** клиент отправляет ClientHello 1790 байт двумя сегментами
+(`1:1401` + `1401:1791`), на сервер приходит **только первый** → сервер ждёт остаток и молчит, соединение висит.
+Провайдер/РКН режет REALITY ClientHello с отпечатком **chrome** именно на порту 443 (обычный TLS `openssl` с тем же SNI проходит — там ClientHello ~300 б в одном сегменте).
+
+**Матрица проверок (порт 443, тот же сервер/ключи):**
+
+| `fingerprint` | результат |
+|---|---|
+| `chrome` | 000, зависает |
+| `randomized` | 000 |
+| `firefox` | **200 ×3, 26.5 МБ/с** |
+| `safari` | **200 ×3, 28.5 МБ/с** |
+| любой, но порт **8443** (тестовый инстанс) | 200 (обход по порту тоже работает) |
+
+**Что сделано на Pi:** `chrome` → `firefox` в `/usr/local/etc/xray/vless-tun.json` и в профилях
+`upstreams/{berlin,vps1}.json` (бэкапы рядом `*.bak.fp<YYYYMMDD-HHMMSS>`), `systemctl restart xray-vless-tun`.
+Проверка: exit IP `177.3.221.161`, `youtube.com` 200 за 0.54 с, `api.telegram.org` 302, `vpn0` →
+`speed.cloudflare.com` **16.9 МБ/с**, маршрутов 2599. Порт 443 оставлен (менять на 8443 не потребовалось).
+
+**Что осталось у пользователя:** в клиентах (телефон, Happ/v2rayNG) тоже поставить отпечаток **firefox**
+(в ссылке `fp=firefox`) — со `chrome` там будет то же зависание. Ссылка клиента:
+`vless://0cb6222e-3250-4695-aceb-efa6f6a1f4fd@177.3.221.161:443?type=tcp&security=reality&pbk=MW5lwQLuDo8V8rBOLfVWR7mlqklE-pcTx-NPgaXbHj0&fp=firefox&sni=cdn.jsdelivr.net&sid=49e9528b&flow=xtls-rprx-vision#berlin-py-pi`
+
+**Если повторится:** сначала проверить отпечаток (`vpn-upstream test berlin` с `--fingerprint`-вариантом),
+потом порт (8443), и только затем трогать сервер — сервер тут ни при чём.
+
+## Обновление 22.10.2026 (вечер): ✅ РЕШЕНО — `vpn0` переведён на Берлин `177.3.221.161`
+
+**Итог:** создан новый клиент `py-pi` в 3x-ui на VDS `177.3.221.161` (PLAY2GO, Берлин, тот же хостер,
+тот же VLESS+REALITY+Vision, порт 443, SNI `cdn.jsdelivr.net`), `vless-tun.json` на Pi переведён на него.
+
+| Замер | Было (VPS2 `13.143.175.34`) | Стало (Берлин `177.3.221.161`) |
+|---|---|---|
+| Pi → socks → `dl.google.com` | 165–181 КБ/с | **2.6 МБ/с (21 Мбит/с)** |
+| `vpn0` → `dl.google.com` | 181 КБ/с | **5.04 МБ/с (40 Мбит/с)** |
+| `vpn0` → `youtube.com` | — | **1.37 МБ/с**, 200 |
+| exit IP | 13.143.175.34 | 177.3.221.161 |
+
+⇒ Окончательный диагноз: **дефектный/зашейпленный канал именно у сервера `13.143.175.34`**
+(не порт 443, не VLESS, не малинка, не конфиг — Берлин на идентичном стеке работает в 20+ раз быстрее).
+
+Бэкап конфига на Pi: `/usr/local/etc/xray/vless-tun.json.bak.20261022-1746`
+(вернуть: `sudo cp ...bak.20261022-1746 /usr/local/etc/xray/vless-tun.json && sudo systemctl restart xray-vless-tun`).
+Параметры клиента: uuid `0cb6222e-3250-4695-aceb-efa6f6a1f4fd`, pbk `MW5lwQLuDo8V8rBOLfVWR7mlqklE-pcTx-NPgaXbHj0`,
+sid `49e9528b`, sni `cdn.jsdelivr.net`, flow `xtls-rprx-vision`. Детали сервера — `x3ui-vds/CONTINUE_PROMPT.md`.
+
+**Грабли (важно, исправлено):** рестарт `xray-vless-tun` удаляет `vpn0` → ядро сносит **все** маршруты через него,
+включая `default dev vpn0 table 100` (Telegram/fwmark) и 2591 маршрут доменов (их ставит гейтвей по `/api/vpn/resync`).
+Итог: YouTube шёл напрямую (не работал), Telegram тоже. Лечится drop-in'ом
+`/etc/systemd/system/xray-vless-tun.service.d/10-postroute.conf`, который после старта ставит адрес, `default dev vpn0 table 100`,
+правило `fwmark 0x1 table 100` и дёргает `POST http://127.0.0.1:3001/api/vpn/resync`.
+Проверено: после `systemctl restart xray-vless-tun` маршруты и YouTube восстанавливаются сами.
+Если правите/пересоздаёте юнит — drop-in сохранять обязательно.
+
+**Как мерить:** `speedtest` через `vpn0` падает (`Cannot read from socket`) — его потоки не проходят tun с MTU 1420;
+скорость мерить `curl -o /dev/null --interface vpn0 https://dl.google.com/go/go1.22.0.linux-amd64.tar.gz`.
+
+**Выбор сервера (добавлено 22.10.2026):** `/usr/local/sbin/vpn-upstream` (симлинк `/usr/local/bin/vpn-upstream`),
+профили в `/usr/local/etc/xray/upstreams/*.json` (+`.desc`): `berlin` (активен), `vps2`, `vps1`.
+```bash
+vpn-upstream list          # список профилей, * — активный
+vpn-upstream status        # профиль, маршруты, exit IP, скорость
+vpn-upstream test vps2     # проверка БЕЗ переключения (временный socks :19080, нужен sudo -n)
+sudo vpn-upstream use vps2 # переключить vpn0 (бэкап + рестарт + проверка)
+```
+Новый сервер = положить пару файлов `имя.json`/`имя.desc` в `upstreams/`. Подписку (несколько серверов автоматом) — отдельной задачей.
+Состояние на 22.10.2026 18:10: активен **berlin**, `vless-tun.json` → `177.3.221.161:443` (uuid `0cb6222e-…`),
+exit IP `177.3.221.161`, скорость через `vpn0` 5–25 МБ/с. VPS2 перезагружен — после ребута 85 КБ/с (был 21–165 КБ/с), т.е. канал не лечится.
+
+## Диагностика 22.10.2026 (история): «YouTube тормозит» — виноват канал до VPS2
+
+**Симптом:** видео на YouTube через малинку тормозит.
+
+**Найденная причина (замеры):**
+1. Весь YouTube завёрнут в `vpn0` (`ip route get 142.251.151.4` → `dev vpn0`).
+2. Канал до **VPS2 `13.143.175.34` (PLAY2GO, AS219337)** из домашней сети = **~1 Мбит/с**:
+   прямой HTTP (`:18080`) и `scp` (`:22`) дают 96–137 КБ/с, при этом ICMP 0 % потерь, RTT 48 мс,
+   `cwnd:10`. С самого VPS2 в Европу — 39 МБ/с. Значит дело не в малинке и не в xray, а в канале/шейпинге
+   на маршруте к этому хостеру.
+3. Второй слой: **PMTU-дыра**. До VPS2 MTU пути **1450**, ICMP «frag needed» не доходит, а на VPS2
+   `tcp_mtu_probing=0` и MTU 1500 → сервер шлёт пакеты, которые дропаются; download через tun падал
+   до 7 КБ/с (100 МБ за 22 с = 156 КБ), в логе `xray-vless-tun` — шквал повторных `accepted tcp:…`
+   (соединения рвутся). После `echo 1 > /proc/sys/net/ipv4/tcp_mtu_probing` на VPS2 — 30 КБ/с.
+4. Для сравнения: **VPS1 `31.77.132.132`** напрямую даёт 494–625 КБ/с (~4–5 Мбит/с), через xray socks
+   `:10808` — 443–510 КБ/с (xray почти не мешает).
+5. **Где именно узко (контрольный замер):** с VPS2 до Google CDN (`dl.google.com`) — **113 МБ/с**
+   (69 МБ скачались мгновенно), `i.ytimg.com` отвечает за 0.1 с. То есть «VPS ↔ YouTube/Google» — отлично.
+   А с малинки напрямую (`--interface eth0`, без VPN) `i.ytimg.com` **вообще не открывается** (таймаут 14 с),
+   `dl.google.com` — 30 МБ/с. ⇒ узкое место — **канал «дом ↔ VPS2»**, а не VPS ↔ YouTube;
+   и YouTube из дома без VPN недоступен, поэтому он и завёрнут в туннель.
+
+**Что уже сделано:** на VPS2 включён и закреплён MTU-probing:
+```bash
+cat /etc/sysctl.d/99-mtu-probing.conf     # net.ipv4.tcp_mtu_probing=1, net.ipv4.tcp_base_mss=1024
+sysctl -p /etc/sysctl.d/99-mtu-probing.conf
+```
+Временные тестовые HTTP-серверы (`:18080`) на обоих VPS и файлы `/tmp/st.bin` удалены.
+
+**Важно:** нагрузка на VPS2 — 1 vCPU, load average 1.5, **steal ~20 %**, так что даже после починки канала
+запас по CPU там небольшой.
+
+**Что осталось (не блокирует работу):**
+- Решить судьбу VPS2 `13.143.175.34` — канал дефектный, платить смысла нет (проверить, что на нём нет
+  нужных сервисов: `amnezia-xray`, `amnezia-awg2`, reverse-tunnel).
+- `awg0` на Pi без handshake — нужен ли как резерв (см. задачу 6 в `PLAN.md`).
+- Проверить через сутки, что YouTube стабилен (нет обрывов) — при жалобах смотреть `journalctl -u xray-vless-tun`.
+- Опционально: закрыть на Берлине панель `8868`/подписку `2096` наружу (сейчас открыты, нужны телефону).
+
+**Архивный план (уже не актуален):**
+- ~~A: перевести `vpn0` на VPS1 `31.77.132.132` (4–5 Мбит/с) — не понадобилось, Берлин даёт 40 Мбит/с.~~
+- ~~B: брать новый VPS — не понадобилось, использован уже оплаченный Берлин.~~
+
+**Проверка:** `curl -s --interface vpn0 https://api.ipify.org`, `ip route get 142.251.151.4`,
+замер `curl -o /dev/null --interface vpn0 http://cachefly.cachefly.net/10mb.test` (ожидаем >300 КБ/с).
+
+
+## Обновление 03.10.2026 (вечер): Telegram работает через малинку без прокси ✅
+
+**Задача:** «хочу, чтобы тг работал через малинку без прокси».
+**Причина (найдена и доказана):** ipset `vpn_domains` наполняется **из DNS-ответов**, а Telegram ходит
+в свои DC по «зашитым» IP без DNS → в список не попадал → шёл напрямую в домашний провайдер, а тот
+DC режет. `ipset test vpn_domains 149.154.167.51` → **NOT in set** (то же для `91.108.56.130`,
+`91.108.4.1`, `95.161.76.100`) — обычный список доменов тут бессилен.
+
+**Что сделано (малинка):**
+1. `vpn0/static-cidrs.txt` — 8 агрегированных префиксов Telegram (AS62041/AS59930/AS44907/AS62014/AS211157):
+   `91.105.192.0/23, 91.108.4.0/22, 91.108.8.0/21, 91.108.16.0/21, 91.108.56.0/22, 95.161.64.0/20,
+   149.154.160.0/20, 185.76.151.0/24`.
+2. `vpn0/install-static-split.sh` (+ `tgtest.sh`) — ipset `vpn_static` + MARK `0x1` в mangle
+   PREROUTING/FORWARD/OUTPUT → `ip rule fwmark 0x1 lookup 100` (priority 4000) → `table 100 default dev vpn0`.
+   Шлюз не трогаем: набор и правила отдельные, его `cleanup_policy_routing()` удаляет только `vpn_domains`.
+3. Развёрнуто: `/etc/vpn-static-cidrs.txt`, `/usr/local/sbin/vpn-static-split.sh`,
+   `/etc/systemd/system/vpn-static-split.service` (**enabled**, oneshot, `ExecStart=apply` / `ExecStop=off`).
+   Копии исходников на малинке — `/home/buger68/dns-vpn/vpn0/`.
+4. **Проверка A/B** (`sudo bash /home/buger68/dns-vpn/vpn0/tgtest.sh`, TCP/443 с малинки):
+   метка вкл → 4/4 DC OK; метка выкл → 4/4 FAIL, контроль `1.1.1.1` OK; метка вкл снова → 4/4 OK.
+   Счётчики `FORWARD/PREROUTING` растут (246 → 430 пакетов за 10 с) ⇒ клиентский трафик к DC уже идёт
+   через малинку и метится (путь клиента рабочий).
+5. **Устойчивость:** `systemctl stop` + `ipset destroy vpn_static` + `systemctl start` → набор (8) и правила
+   восстанавливаются из `/etc/vpn-static-cidrs.txt` (отдельный ребут-тест не нужен).
+
+**Эксплуатация:**
+```bash
+sudo /usr/local/sbin/vpn-static-split.sh status|apply|off
+cd /home/buger68/dns-vpn/vpn0 && sudo ./install-static-split.sh install   # обновить файлы/юнит
+journalctl -u vpn-static-split.service -n 10 --no-pager
+```
+Добавить ещё сервис: CIDR в `static-cidrs.txt` → `apply`. UDP (MTProto) закрывается тем же правилом (матч по dst).
+
+**Грабли (проверено):**
+- `ip rule` печатает метку как `fwmark 0x1` → сравнение с `0x01` не срабатывает (был
+  `RTNETLINK answers: File exists` при каждом apply); в скрипте теперь нормализация `printf '0x%x'`.
+- `iptables`/`ipset` на малинке — nft-бэкенд (правила видны и в `nft list ruleset`).
+- Утилиты `conntrack` нет; для A/B всегда новое соединение (свой source-порт), иначе старая сессия исказит вывод.
+- `ipset`/`iptables` отсутствуют в PATH у не-root ssh-сессий (`command -v` пусто) — смотреть абсолютные пути.
+
+**Следующие шаги:**
+1. Проверка с телефона (пользователь): Telegram (чат/медиа/звонки) через профиль AmneziaWG на малинку — без прокси.
+2. При необходимости дописать в `static-cidrs.txt` другие сервисы, работающие «по IP» (WhatsApp/Signal/Meta).
+3. Отложено: RU-egress VPS в РФ (Xray `geoip:ru → RU-VPS` + его IP в `/var/lib/ru-guard/allow4.txt`) — см. `ru-segment-guard/`.
+
+## Обновление 03.10.2026: upstream переведён на VLESS (интерфейс `vpn0`) ✅
+Пользователь: «надо переводить малинку, с возможностью выбора; UDP работает, но больше ничего;
+купил новый VPS с VLESS».
+
+### Что выяснилось про старый AWG-сервер `64.188.66.2`
+* Ему **нельзя верить по handshake**: туннель поднимается (`latest handshake` свежий),
+  но данные не ходят — `transfer: 21.9 KiB received, 12.67 GiB sent`, ICMP к `10.8.1.1`
+  100 % потерь, `curl` через awg1 молчит. Это ровно то, что видел пользователь («UDP работает,
+  а больше ничего»). TCP-часть IP с РФ при этом режется (22/443 filtered), с внешних узлов 443 открыт.
+* Поэтому AWG оставлен как **вариант в списке** (для отката/когда сервер починят), а рабочим
+  upstream'ом стал VLESS.
+
+### Что сделано (малинка)
+1. Новый VPS `13.143.175.34:443` (Frankfurt, AS219337 PLAY2GO - FZCO): VLESS + Reality,
+   SNI `www.googletagmanager.com`, fp firefox, flow xtls-rprx-vision. TCP 443 с дома открыт,
+   check-host OK (в т.ч. узел `ru1`). Ссылка — `vpn0/clients-local/pi-vless.txt`.
+2. Поднят **внешний upstream** — tun-интерфейс **`vpn0`** (Xray: inbound `tun` → outbound `vless+reality`):
+   * конфиг `/usr/local/etc/xray/vless-tun.json`, сервис `xray-vless-tun.service` (enabled, Restart=always);
+   * установщик: `vpn0/install-vpn0.sh` (рендерит конфиг из `vless://`-ссылки, ставит сервис);
+   * ключевое: в Xray-tun обязателен `gateway: ["10.99.0.1/30"]` (иначе нет IPv4-адреса и трафик
+     не идёт) и **нельзя** задавать `autoSystemRoutingTable` (иначе Xray сам добавит маршруты);
+     адрес `10.99.0.1/30` дополнительно ставится `ExecStartPost` (нужен для masquerade шлюза).
+3. Шлюз научился работать с внешними upstream'ами (без `/etc/wireguard/<iface>.conf`):
+   * `main.py`: если конфига нет, но интерфейс up — переключаемся без попытки «поднять» его как WG;
+   * `wg_manager.available_upstreams()`: помечает такие интерфейсы `external: true` и берёт подписи
+     из `UPSTREAM_EXTRA_FILE` (`/app/upstream-extra.json`: `VLESS (tun)`, `13.143.175.34:443`);
+   * добавлен `POST /api/vpn/resync` + `resync_routes()` — пере-применение точечных маршрутов, когда
+     внешний tun пересоздался (сервис Xray рестартовал) — это же дёргает `ExecStartPost` юнита;
+   * `docker-compose.yml` (и на малинке, и в репо): `VPN_UPSTREAMS=wg0,awg1,vpn0`,
+     `UPSTREAM_EXTRA_FILE`, монтирование `upstream-extra.json`.
+4. Развёрнуто на малинке: файлы закопированы в контейнер (`docker cp` + `docker commit dns-vpn-gateway:awg`),
+   бэкапы: образ `dns-vpn-gateway:pre-vpn0`, файлы/`compose` — `/home/buger68/dns-vpn.backup-vpn0-20261003-204344/`.
+5. **Проверено сквозным тестом**: LAN-клиент → `1.1.1.1/cdn-cgi/trace` = `ip=13.143.175.34, loc=DE`;
+   обычный трафик — по-прежнему домашний (`178.70.248.133`); DNS-гейтвей :5354 отвечает;
+   `awg1` при этом не тронут. Переключение в обе стороны (`awg1 ⇄ vpn0`) мигрирует 1991–1995 маршрутов
+   с 0 ошибок, `upstream.json` сохраняет выбор.
+
+### Как переключать (выбор upstream)
+```bash
+# UI: http://192.168.0.99:3001 → вкладка 🔐 WireGuard → блок 🔀 Upstream → «Переключить»
+# API:
+curl -X POST -H 'Content-Type: application/json' -d '{"interface":"vpn0"}' http://192.168.0.99:3001/api/vpn/switch  # VLESS
+curl -X POST -H 'Content-Type: application/json' -d '{"interface":"awg1"}' http://192.168.0.99:3001/api/vpn/switch  # AmneziaWG
+curl -X POST http://192.168.0.99:3001/api/vpn/resync                                                              # пере-применить маршруты
+ip route show table 100 | head -1      # куда смотрит default таблицы 100
+ip route get 142.250.154.91            # управляемый IP -> dev vpn0 (или awg1)
+```
+**Сейчас upstream = `vpn0`** (`upstream.json` = `{"interface":"vpn0"}`).
+
+### Откат (если что-то не так)
+```bash
+curl -X POST -H 'Content-Type: application/json' -d '{"interface":"awg1"}' http://192.168.0.99:3001/api/vpn/switch
+# полностью убрать эксперимент: systemctl disable --now xray-vless-tun (интерфейс и маршруты уйдут),
+# вернуть прежний образ/файлы: docker tag dns-vpn-gateway:pre-vpn0 ... см. docker-compose.yml и бэкап-каталог
+```
+
+
 ## Текущая задача: ✅ ВЫПОЛНЕНА (25.09.2026) — «весь трафик ушёл в VPN» после замены AWG-конфига
 
 ### Симптом и причина
@@ -32,9 +288,13 @@ v6 `32764/32765` + таблица 51820. Всё, что делал `disable_full
    управляемый IP → awg1, exit-IP Pi `178.69.26.235`, exit через awg1 `64.188.66.2`, handshake/transfer живые,
    `dia2.vezdenet.ru` → 200 с внешних узлов (inbound работает)
 
-### Актуальные факты (обновлено 25.09.2026)
-- Upstream: `awg1` → **новый** AmneziaWG-сервер `64.188.66.2:46914`, адрес `10.8.1.7/32` (старый `31.77.132.132:51930` больше не используется)
-- `wg0` по-прежнему нерабочий (нет модуля ядра), `awg1` поднимается userspace `amneziawg-go` внутри контейнера
+### Актуальные факты (обновлено 03.10.2026)
+- **Upstream сейчас: `vpn0` — VLESS+Reality `13.143.175.34:443`** (туннель поднимает
+  `xray-vless-tun.service`, конфиг `/usr/local/etc/xray/vless-tun.json`, см. `vpn0/README.md`).
+  Переключается в UI/API; альтернативы: `awg1` (AmneziaWG, `64.188.66.2:46914` — handshake есть,
+  **данные не ходят**) и `wg0` (мёртвый, `77.110.107.208:63320`).
+- **Домашний белый IP сменился: `178.70.248.133`** (был `92.100.102.161`) — записи в DNS на старый
+  адрес мертвы (последствие для `dia/dia2.vezdenet.ru` и планов по `ha/nc`).
 - Репозиторий: `/home/buger68/pythelm/pi_vpn_split/` (origin github.com/buger68/pi_vpn_split), на Pi — `/home/buger68/dns-vpn/`
 - UI/API: `http://192.168.0.99:3001`, DNS-гейтвей :5354 (upstream AdGuard :53)
 
