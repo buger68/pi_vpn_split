@@ -1,13 +1,13 @@
 import threading
 from flask import Flask, render_template, request, jsonify
-from config import WEB_HOST, WEB_PORT, VPN_INTERFACE, DNS_PORT, DATA_FILE
+from config import (WEB_HOST, WEB_PORT, VPN_INTERFACE, DNS_PORT, DATA_FILE,
+                    STATIC_ROUTES_FILE)
 from domain_store import DomainStore
 from route_manager import RouteManager
 from wg_manager import WireGuardManager
 import subprocess
 import json
 import os
-import time
 
 app = Flask(__name__)
 
@@ -15,47 +15,9 @@ app = Flask(__name__)
 domain_store: DomainStore = None
 route_manager: RouteManager = None
 wg_manager: WireGuardManager = None
-dns_server: 'DNSServer' = None
-
-
-# ===== split-режим после подъёма/перезапуска туннеля =====
-
-def _restore_routes_background():
-    """Фон: вернуть per-IP маршруты (они гибнут вместе с интерфейсом при `awg-quick down`)
-    и перерезолвить управляемые домены."""
-    try:
-        if domain_store is not None and route_manager is not None:
-            # интерфейс пересоздан → в ядре маршрутов нет, а в памяти они «есть»
-            route_manager.resync_active_routes()
-            ips = set()
-            for d in domain_store.list_domains():
-                ips.update(domain_store.get_domain_ips(d))
-            if ips:
-                route_manager.sync_routes(ips, skip_deletes=True)
-                print(f"[WEB] Маршруты восстановлены: {len(ips)} IP")
-    except Exception as e:
-        print(f"[WEB] Ошибка восстановления маршрутов: {e}")
-    if dns_server is not None:
-        try:
-            dns_server._refresh_all_managed()
-        except Exception as e:
-            print(f"[WEB] Ошибка ре-резолвинга: {e}")
-
-
-def _restore_split_state(reason: str = ""):
-    """Вернуть split-режим после start/restart туннеля.
-
-    `awg-quick up` с `AllowedIPs = 0.0.0.0/0` (так выглядят конфиги Amnezia) ставит
-    full-tunnel правила 3998/3999 (и 32764/32765 для IPv6) + таблицу 51820 —
-    тогда ВЕСЬ трафик малинки уходит в VPN. Плюс `awg-quick down` удаляет интерфейс,
-    а с ним — default таблицы 100 и все per-IP маршруты. Здесь всё это возвращаем.
-    """
-    if route_manager is None:
-        return
-    route_manager.disable_full_tunnel()
-    route_manager.setup_policy_routing()
-    print(f"[WEB] Split-режим восстановлен ({reason})" if reason else "[WEB] Split-режим восстановлен")
-    threading.Thread(target=_restore_routes_background, daemon=True).start()
+switch_upstream = None      # функция из main: переключить upstream (wg0 <-> awg1)
+get_upstreams = None        # функция из main: список доступных интерфейсов
+current_upstream = None     # текущий выбранный интерфейс
 
 
 @app.route("/")
@@ -92,31 +54,6 @@ def api_list_domains():
     return jsonify(result)
 
 
-@app.route("/api/domains/detail", methods=["GET"])
-def api_list_domains_detail():
-    """Вернуть домены с мета-данными IP (ttl, last_resolved)"""
-    domains = domain_store.list_domains()
-    result = {}
-    now = time.time()
-    for d in domains:
-        ips_meta = domain_store.get_domain_ips_with_meta(d)
-        result[d] = {}
-        for ip, meta in ips_meta.items():
-            last_resolved = meta.get("last_resolved", 0)
-            ttl = meta.get("ttl", 300)
-            # человекочитаемое время
-            if last_resolved > 0:
-                age = int(now - last_resolved)
-                result[d][ip] = {
-                    "ttl": ttl,
-                    "age_sec": age,
-                    "last_resolved_ago": f"{age // 60}m {age % 60}s ago" if age < 3600 else f"{age // 3600}h {(age % 3600) // 60}m ago"
-                }
-            else:
-                result[d][ip] = {"ttl": ttl, "age_sec": 0, "last_resolved_ago": "not resolved"}
-    return jsonify(result)
-
-
 @app.route("/api/domains/add", methods=["POST"])
 def api_add_domain():
     data = request.get_json()
@@ -126,9 +63,6 @@ def api_add_domain():
     if not domain:
         return jsonify({"error": "Домен не может быть пустым"}), 400
     if domain_store.add_domain(domain):
-        # Немедленный резолвинг через фоновый поток
-        if dns_server:
-            threading.Thread(target=dns_server._refresh_all_managed, daemon=True).start()
         return jsonify({"status": "ok", "domain": domain})
     return jsonify({"error": "Домен уже существует", "domain": domain}), 409
 
@@ -178,6 +112,35 @@ def api_list_routes():
     return jsonify({"routes": routes})
 
 
+# ===== API: статические CIDR-маршруты (Telegram и т.п.) =====
+
+@app.route("/api/static-routes", methods=["GET"])
+def api_list_static_routes():
+    if not route_manager:
+        return jsonify({"error": "RouteManager не инициализирован"}), 500
+    return jsonify({"nets": route_manager.get_static_routes(),
+                    "interface": route_manager.interface,
+                    "file": STATIC_ROUTES_FILE})
+
+
+@app.route("/api/static-routes/add", methods=["POST"])
+def api_add_static_route():
+    if not route_manager:
+        return jsonify({"error": "RouteManager не инициализирован"}), 500
+    data = request.get_json(silent=True) or {}
+    res = route_manager.add_static_route(data.get("cidr") or data.get("net") or "")
+    return (jsonify(res), 400) if "error" in res else jsonify(res)
+
+
+@app.route("/api/static-routes/remove", methods=["POST"])
+def api_remove_static_route():
+    if not route_manager:
+        return jsonify({"error": "RouteManager не инициализирован"}), 500
+    data = request.get_json(silent=True) or {}
+    res = route_manager.remove_static_route(data.get("cidr") or data.get("net") or "")
+    return (jsonify(res), 400) if "error" in res else jsonify(res)
+
+
 # ===== API: WireGuard =====
 
 @app.route("/api/wg/status", methods=["GET"])
@@ -217,7 +180,6 @@ def api_wg_start():
         return jsonify({"error": "WG Manager не инициализирован"}), 500
     success, message = wg_manager.start()
     if success:
-        _restore_split_state("wg/start")
         return jsonify({"status": "ok", "message": message})
     return jsonify({"error": message}), 500
 
@@ -238,7 +200,6 @@ def api_wg_restart():
         return jsonify({"error": "WG Manager не инициализирован"}), 500
     success, message = wg_manager.restart()
     if success:
-        _restore_split_state("wg/restart")
         return jsonify({"status": "ok", "message": message})
     return jsonify({"error": message}), 500
 
@@ -251,8 +212,9 @@ def api_status():
     return jsonify({
         "domains_count": len(domain_store.list_domains()),
         "routes_count": len(route_manager.get_active_routes()),
-        "vpn_interface": wg_status.get("interface") or _web_state("current_upstream") or VPN_INTERFACE,
-        "upstream": _web_state("current_upstream"),
+        "static_routes_count": len(route_manager.get_static_routes()),
+        "vpn_interface": wg_status.get("interface") or current_upstream or VPN_INTERFACE,
+        "upstream": current_upstream,
         "vpn_tool": wg_status.get("tool", ""),
         "vpn_tool_label": wg_status.get("tool_label", ""),
         "wg_up": wg_status.get("up", False),
@@ -284,12 +246,14 @@ def api_save_settings():
     new_dns = data.get("dns_port", DNS_PORT)
     new_web = data.get("web_port", WEB_PORT)
     
+    # Читаем текущий config.py и заменяем порты
     try:
         with open(CONFIG_FILE, "r") as f:
             content = f.read()
     except:
         return jsonify({"error": "Не удалось прочитать config.py"}), 500
     
+    # Замена значений
     import re
     content = re.sub(r'WEB_PORT\s*=\s*int\(os\.getenv\("WEB_PORT",\s*"[^"]*"\)\)',
                      f'WEB_PORT = int(os.getenv("WEB_PORT", "{new_web}"))', content)
@@ -340,12 +304,14 @@ def api_backup_import():
     
     results = {"domains_added": 0, "wg_config_loaded": False}
     
+    # Импорт WireGuard конфига
     if "wireguard_config" in data and data["wireguard_config"]:
         if wg_manager:
             success, error = wg_manager.save_config(data["wireguard_config"])
             if success:
                 results["wg_config_loaded"] = True
     
+    # Импорт доменов
     if "domains" in data and isinstance(data["domains"], dict):
         for domain in data["domains"]:
             domain = domain.strip().lower()
@@ -423,20 +389,13 @@ def api_remove_preset(preset_id):
 
 
 # ===== API: Upstream (WireGuard / AmneziaWG) =====
-# Текущий upstream и функции переключения выставляет main.py:
-#   web_ui.get_upstreams, web_ui.switch_upstream, web_ui.current_upstream
-
-def _web_state(key, default=None):
-    return globals().get(key, default)
-
 
 @app.route("/api/vpn/upstreams", methods=["GET"])
 def api_vpn_upstreams():
     """Список доступных туннелей: wg0 (WireGuard), awg1 (AmneziaWG) и т.п."""
-    get_up = _web_state("get_upstreams")
-    items = get_up() if get_up else []
+    items = get_upstreams() if get_upstreams else []
     return jsonify({
-        "current": _web_state("current_upstream"),
+        "current": current_upstream,
         "upstreams": items,
     })
 
@@ -448,13 +407,12 @@ def api_vpn_switch():
     iface = (data.get("interface") or data.get("upstream") or "").strip()
     if not iface:
         return jsonify({"error": "Поле 'interface' обязательно"}), 400
-    switch_fn = _web_state("switch_upstream")
-    if switch_fn is None:
+    if switch_upstream is None:
         return jsonify({"error": "Переключение недоступно"}), 500
-    result = switch_fn(iface)
+    result = switch_upstream(iface)
     if isinstance(result, dict) and result.get("error"):
         return jsonify(result), 400
-    return jsonify({"status": "ok", **(result or {})})
+    return jsonify({"status": "ok", **result})
 
 
 @app.route("/api/vpn/<string:action>", methods=["POST"])
@@ -470,9 +428,6 @@ def api_vpn_action(action):
         ok, msg = wg_manager.restart()
     else:
         return jsonify({"error": "Неизвестное действие"}), 404
-    if ok and action in ("start", "restart"):
-        # awg-quick мог включить полный туннель и снести per-IP маршруты — возвращаем split
-        _restore_split_state(f"vpn/{action}")
     return jsonify({"status": "ok" if ok else "error", "message": msg,
                     "interface": wg_manager.interface, "tool": wg_manager.tool})
 

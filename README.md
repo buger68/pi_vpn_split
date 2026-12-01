@@ -167,3 +167,94 @@ echo "nameserver 8.8.8.8" | sudo tee /etc/resolv.conf
 ```
 ghcr.io/buger68/pi_vpn_split:latest
 ```
+
+## Upstream: WireGuard ИЛИ AmneziaWG (переключение на ходу)
+
+Шлюз не привязан к одному туннелю — upstream выбирается на ходу из веб-интерфейса.
+
+| Переменная env | Смысл |
+|---|---|
+| `VPN_INTERFACE` | upstream по умолчанию (например `wg0`) |
+| `VPN_UPSTREAMS` | какие интерфейсы разрешено выбирать (`wg0,awg1`) |
+| `VPN_TYPE` | `auto` \| `wg` \| `awg` (auto — по имени интерфейса и AWG-параметрам в конфиге) |
+| `UPSTREAM_STATE_FILE` | где хранится выбранный upstream (по умолчанию `/app/upstream.json`, монтируется с хоста) |
+
+Конфиги туннелей лежат в `/etc/wireguard`: `wg0.conf` (WireGuard) и `awg1.conf` (AmneziaWG).
+У AWG-конфига для шлюза обязателен `Table = off` — маршрутизацией управляет сам шлюз.
+Для AmneziaWG в контейнер монтируются бинарники с хоста: `/usr/local/bin/{awg,awg-quick,amneziawg-go}`
+(на Pi ядро без модуля → используется userspace `amneziawg-go`).
+
+```bash
+# переключение из UI: вкладка 🔐 WireGuard → 🔀 Upstream туннеля → «Переключить»
+curl -X POST -H 'Content-Type: application/json' -d '{"interface":"awg1"}' http://192.168.0.99:3001/api/vpn/switch
+
+# проверка
+ip route show table 100        # default dev awg1 scope link
+ip route get 172.217.118.4     # управляемый IP -> dev awg1
+ip route get 8.8.8.8           # обычный IP -> via 192.168.0.1 dev eth0
+sudo awg show awg1 | tail -3   # latest handshake / transfer
+```
+
+Переключение переносит **все** точечные маршруты, `default` таблицы 100 и правила NAT/FORWARD на выбранный
+туннель — перезапуск контейнера не требуется. Выбор сохраняется в `upstream.json` и применяется после рестарта.
+
+
+## Внешний upstream `vpn0` (VLESS/REALITY)
+
+Шлюз может маршрутизировать трафик через внешний tun `vpn0`, который поднимает
+systemd-сервис `xray-vless-tun` (конфигом такого интерфейса шлюз не управляет).
+Подпись и подсказка задаются в `upstream-extra.json`:
+
+```json
+{
+  "vpn0": {
+    "tool_label": "VLESS (tun)",
+    "endpoint": "177.3.221.161:443",
+    "note": "Xray VLESS+Reality (SNI cdn.jsdelivr.net, flow xtls-rprx-vision); tun vpn0 поднимает systemd-сервис xray-vless-tun",
+    "hint": "sudo systemctl status xray-vless-tun"
+  }
+}
+```
+
+`ExecStartPost` сервиса `xray-vless-tun` вызывает `POST /api/vpn/resync`: после
+пересоздания интерфейса ядро теряет точечные маршруты, и шлюз пере-применяет их.
+
+```bash
+# переключиться на внешний tun
+curl -X POST -H 'Content-Type: application/json' -d '{"interface":"vpn0"}' http://192.168.0.99:3001/api/vpn/switch
+
+# пере-применить точечные маршруты после пересоздания vpn0
+curl -X POST http://192.168.0.99:3001/api/vpn/resync
+```
+
+## Статические маршруты (без DNS)
+
+Часть сервисов ходит на зашитые в клиент IP (Telegram: DC-адреса), DNS-запроса на
+них нет — точечный маршрут сам не появится. Такие подсети лежат в `static-routes.json`
+(`STATIC_ROUTES_FILE`) и применяются при старте и ресинке:
+
+```json
+{"nets": ["91.108.4.0/22", "149.154.160.0/20"]}
+```
+
+Правятся из веб-интерфейса (вкладка «Маршруты») или через `/api/static-routes/add`
+и `/api/static-routes/remove`. Подсети, пересекающиеся с `LAN_NET`, отклоняются.
+
+## LAN-шлюз (Pi как роутер для домашней сети)
+
+Docker держит `FORWARD policy DROP`, поэтому клиенты, у которых шлюз = `192.168.0.99`,
+без явных accept-правил остаются без интернета. Шлюз создаёт цепочку `lan_forward`
+и NAT для трафика LAN → LAN-интерфейс:
+
+| env | по умолчанию | смысл |
+|---|---|---|
+| `LAN_FORWARD_ENABLED` | `1` | включить правила LAN-forward |
+| `LAN_IFACE` | `eth0` | LAN-интерфейс |
+| `LAN_NET` | `192.168.0.0/24` | домашняя подсеть |
+
+## MSS clamp (PMTU black hole)
+
+tun `vpn0` имеет MTU 1420, а клиенты LAN считают MSS от своего MTU 1500 (1460 байт) —
+такие сегменты не влезают в туннель: соединение открывается, но крупные ответы и
+загрузки «подвисают». Шлюз клампит MSS на SYN, идущих в туннель (`MSS_CLAMP`,
+по умолчанию 1360; `0` — выключить).

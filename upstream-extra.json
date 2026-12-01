@@ -1,0 +1,8 @@
+{
+  "vpn0": {
+    "tool_label": "VLESS (tun)",
+    "endpoint": "177.3.221.161:443",
+    "note": "Xray VLESS+Reality (SNI cdn.jsdelivr.net, flow xtls-rprx-vision); tun vpn0 поднимает systemd-сервис xray-vless-tun",
+    "hint": "sudo systemctl status xray-vless-tun"
+  }
+}

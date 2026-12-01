@@ -48,7 +48,7 @@
         .ip-list { display: flex; flex-wrap: wrap; gap: 4px; }
         .ip-badge {
             background: #0f172a; padding: 2px 8px; border-radius: 4px; font-size: 12px;
-            font-family: 'Courier New', monospace; color: #a5b4fc; cursor: default;
+            font-family: 'Courier New', monospace; color: #a5b4fc;
         }
         .empty-state { text-align: center; padding: 30px; color: #64748b; }
         .status-bar {
@@ -91,12 +91,6 @@
         .wg-detail-value { color: #a5b4fc; word-break: break-all; }
         .edit-port { width: 100px; background: #0f172a; border: 1px solid #334155; border-radius: 4px; padding: 4px 8px; color: #e2e8f0; text-align: right; font-family: 'Courier New', monospace; }
         .edit-port:focus { border-color: #38bdf8; outline: none; }
-        .tooltip { position: relative; }
-        .tooltip:hover:after {
-            content: attr(data-tip); position: absolute; bottom: 130%; left: 50%; transform: translateX(-50%);
-            background: #1e293b; color: #94a3b8; padding: 4px 8px; border-radius: 4px; font-size: 11px;
-            white-space: nowrap; border: 1px solid #334155; z-index: 10;
-        }
     </style>
 </head>
 <body>
@@ -151,14 +145,42 @@
     <div id="tab-routes" class="tab-content">
         <div class="card">
             <h2>🛣️ Активные маршруты</h2>
-            <p class="hint" style="margin-top:-12px">Точечные маршруты к IP управляемых доменов через wg0</p>
+            <p class="hint" style="margin-top:-12px">Точечные маршруты к IP управляемых доменов через туннель</p>
             <table><thead><tr><th>IP-адрес</th><th>Интерфейс</th></tr></thead>
             <tbody id="routes-tbody"><tr><td colspan="2" class="empty-state">Нет маршрутов</td></tr></tbody></table>
+        </div>
+        <div class="card">
+            <h2>📌 Статические подсети (по адресам, без DNS)</h2>
+            <p class="hint" style="margin-top:-12px">Нужны сервисам, которые ходят на зашитые в клиент адреса (Telegram:
+                дата-центры <span class="mono">91.108.x</span>, <span class="mono">149.154.160.0/20</span>). Хранятся в
+                <span class="mono" id="static-file">static-routes.json</span></p>
+            <div class="input-group">
+                <input type="text" id="static-net-input" placeholder="149.154.160.0/20"
+                       onkeydown="if(event.key==='Enter')addStaticRoute()">
+                <button class="btn btn-primary" onclick="addStaticRoute()">Добавить</button>
+            </div>
+            <table><thead><tr><th>Подсеть</th><th>Интерфейс</th><th></th></tr></thead>
+            <tbody id="static-tbody"><tr><td colspan="3" class="empty-state">Нет статических подсетей</td></tr></tbody></table>
         </div>
     </div>
 
     <!-- WireGuard -->
     <div id="tab-wg" class="tab-content">
+        <div class="card">
+            <h2>🔀 Upstream туннеля (WireGuard / AmneziaWG)</h2>
+            <div class="wg-status-grid">
+                <div class="wg-stat"><div class="wg-stat-label">Текущий</div><div id="up-current" class="wg-stat-value mono">...</div></div>
+                <div class="wg-stat"><div class="wg-stat-label">Тип</div><div id="up-type" class="wg-stat-value">...</div></div>
+            </div>
+            <table style="width:100%;margin-top:10px">
+                <thead><tr><th>Интерфейс</th><th>Тип</th><th>Поднят</th><th>Endpoint</th><th></th></tr></thead>
+                <tbody id="upstreams-tbody"><tr><td colspan="5" class="empty-state">Загрузка…</td></tr></tbody>
+            </table>
+            <div style="color:#64748b;font-size:12px;margin-top:6px">
+                Список берётся из /etc/wireguard/*.conf и переменной VPN_UPSTREAMS. Переключение переносит
+                точечные маршруты, таблицу 100 и NAT на выбранный туннель.
+            </div>
+        </div>
         <div class="card">
             <h2>🔐 Статус</h2>
             <div class="wg-status-grid">
@@ -260,6 +282,21 @@ async function importDomains(e) {
     e.target.value='';
 }
 
+// Статические подсети (CIDR, без DNS)
+async function addStaticRoute(){
+    let v=document.getElementById('static-net-input').value.trim();
+    if(!v){showAlert('Введите подсеть, например 149.154.160.0/20','error');return;}
+    let r=await api('/api/static-routes/add','POST',{cidr:v});
+    if(r.error)showAlert(r.error,'error');
+    else{showAlert('Подсеть '+r.net+' направлена в туннель'+(r.applied?'':' (маршрут не применился)'),r.applied?'success':'error');
+         document.getElementById('static-net-input').value='';loadData();}
+}
+async function removeStaticRoute(n){
+    if(!confirm('Удалить статический маршрут '+n+'?'))return;
+    let r=await api('/api/static-routes/remove','POST',{cidr:n});
+    r.status==='ok'?(showAlert('Подсеть '+n+' удалена'),loadData()):showAlert(r.error,'error');
+}
+
 // Полный бэкап
 async function exportFullBackup() {
     let d=await api('/api/backup/export');
@@ -347,11 +384,9 @@ async function removePreset(id){
 }
 
 // Загрузка данных
-let detailCache = {};
 async function loadData(){
     try{
-        let[domains,routes,status,detail]=await Promise.all([api('/api/domains'),api('/api/routes'),api('/api/status'),api('/api/domains/detail')]);
-        detailCache = detail;
+        let[domains,routes,status,staticR]=await Promise.all([api('/api/domains'),api('/api/routes'),api('/api/status'),api('/api/static-routes').catch(()=>({}))]);
         document.getElementById('domains-count').textContent=status.domains_count;
         document.getElementById('routes-count').textContent=status.routes_count;
         let wl=document.getElementById('wg-status-label');
@@ -359,26 +394,56 @@ async function loadData(){
         else{wl.textContent='❌ Остановлен';wl.style.color='#ef4444';}
         let tb=document.getElementById('domains-tbody'),dk=Object.keys(domains);
         if(!dk.length)tb.innerHTML='<tr><td colspan="3" class="empty-state">Нет доменов</td></tr>';
-        else tb.innerHTML=dk.map(d=>{
-            let ipsHtml = domains[d].length
-                ? domains[d].map(ip=>{
-                    let tip = '';
-                    if(detail[d] && detail[d][ip]) {
-                        let m = detail[d][ip];
-                        tip = 'TTL: '+m.ttl+'s, last: '+m.last_resolved_ago;
-                    }
-                    return '<span class="ip-badge tooltip" data-tip="'+esc(tip)+'">'+ip+'</span>';
-                }).join('')
-                : '<span style="color:#64748b;font-size:12px">ожидание</span>';
-            return '<tr><td class="domain-cell">'+esc(d)+'</td><td><div class="ip-list">'+ipsHtml+'</div></td><td><button class="btn btn-danger btn-sm" onclick="removeDomain(\''+esc(d)+'\')">Удалить</button></td></tr>';
-        }).join('');
+        else tb.innerHTML=dk.map(d=>'<tr><td class="domain-cell">'+esc(d)+'</td><td>'+(domains[d].length?domains[d].map(ip=>'<span class="ip-badge">'+ip+'</span>').join(''):'<span style="color:#64748b;font-size:12px">ожидание</span>')+'</td><td><button class="btn btn-danger btn-sm" onclick="removeDomain(\''+esc(d)+'\')">Удалить</button></td></tr>').join('');
         let rt=document.getElementById('routes-tbody');
         if(!routes.routes||!routes.routes.length)rt.innerHTML='<tr><td colspan="2" class="empty-state">Нет маршрутов</td></tr>';
         else rt.innerHTML=routes.routes.map(ip=>'<tr><td class="route-cell">'+ip+'</td><td class="route-cell">'+status.vpn_interface+'</td></tr>').join('');
+        let sf=document.getElementById('static-file');
+        if(sf)sf.textContent=(staticR&&staticR.file)||'static-routes.json';
+        let stb=document.getElementById('static-tbody');
+        if(stb){
+            if(!staticR||!staticR.nets||!staticR.nets.length)stb.innerHTML='<tr><td colspan="3" class="empty-state">Нет статических подсетей</td></tr>';
+            else stb.innerHTML=staticR.nets.map(n=>'<tr><td class="route-cell">'+esc(n)+'</td><td class="route-cell">'+esc(staticR.interface||status.vpn_interface||'')+'</td><td><button class="btn btn-danger btn-sm" onclick="removeStaticRoute(\''+esc(n)+'\')">Удалить</button></td></tr>').join('');
+        }
     }catch(e){}
 }
 
-loadData();loadWGConfig();loadPresets();setInterval(loadData,5000);
+async function loadUpstreams(){
+    try{
+        let d = await api('/api/vpn/upstreams');
+        document.getElementById('up-current').textContent = d.current || '—';
+        let cur = (d.upstreams||[]).find(u=>u.interface===d.current);
+        document.getElementById('up-type').textContent = cur ? cur.tool_label : '—';
+        let tb = document.getElementById('upstreams-tbody');
+        if(!d.upstreams || !d.upstreams.length){
+            tb.innerHTML = '<tr><td colspan="5" class="empty-state">Нет конфигов в /etc/wireguard</td></tr>';
+            return;
+        }
+        tb.innerHTML = d.upstreams.map(u =>
+            '<tr><td class="mono">'+esc(u.interface)+'</td>'+
+            '<td>'+esc(u.tool_label)+'</td>'+
+            '<td>'+(u.up?'✅':'⏹')+'</td>'+
+            '<td class="mono" style="font-size:12px">'+esc(u.endpoint||'')+'</td>'+
+            '<td>'+(u.interface===d.current
+                ? '<b style="color:#10b981">текущий</b>'
+                : '<button class="btn btn-primary btn-sm" onclick="switchUpstream(\''+esc(u.interface)+'\')">Переключить</button>')
+            +'</td></tr>').join('');
+    }catch(e){ console.error(e); }
+}
+
+async function switchUpstream(iface){
+    if(!confirm('Переключить upstream на '+iface+'?')) return;
+    try{
+        let r = await fetch('/api/vpn/switch',{method:'POST',headers:{'Content-Type':'application/json'},
+            body:JSON.stringify({interface:iface})});
+        let d = await r.json();
+        if(d.error){ showAlert('Ошибка: '+d.error,'error'); }
+        else { showAlert('Upstream переключён: '+(d.info||iface),'success'); }
+        loadUpstreams(); loadWGStatus(); loadData();
+    }catch(e){ showAlert('Ошибка запроса: '+e,'error'); }
+}
+
+loadData();loadWGConfig();loadPresets();loadUpstreams();setInterval(loadData,5000);
 </script>
 </body>
 </html>

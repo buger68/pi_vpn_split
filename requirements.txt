@@ -1,5 +1,4 @@
-flask>=2.0
-# dnspython 2.9+ вынес DoH в опциональные зависимости (httpx2/httpcore2/h2).
-# Без extra [doh] любой dns.query.https() падает с "DNS-over-HTTP3 is not available"
-# и шлюз молча уходит в незашифрованный UDP-fallback.
+flask>=2.3.0
+# DoH в dnspython 2.9+ живёт в опциональных зависимостях (httpx2/httpcore2/h2);
+# без extra [doh] dns.query.https() падает и шлюз молча уходит в UDP-fallback.
 dnspython[doh]>=2.4.0

@@ -1,17 +1,16 @@
 #!/usr/bin/env python3
 """
 DNS-VPN Gateway
-Шлюз-прокси + DNS-сервер с веб-интерфейсом.
-Перехватывает DNS-запросы для указанных доменов,
-резолвит их IP и направляет трафик через туннель (WireGuard `wg0` ИЛИ AmneziaWG `awg1`)
-используя ipset + policy routing. Upstream переключается в веб-интерфейсе.
+Шлюз + DNS-сервер с веб-интерфейсом.
+Управляемые домены резолвятся, их IP попадают в ipset и направляются в туннель
+(**WireGuard** `wg*` или **AmneziaWG** `awg*` — upstream переключается в веб-интерфейсе).
 """
 
 import json
 import os
-import threading
-import sys
 import signal
+import sys
+import threading
 import time
 
 from config import (DNS_PORT, WEB_PORT, WEB_HOST, VPN_INTERFACE, VPN_UPSTREAMS,
@@ -19,22 +18,32 @@ from config import (DNS_PORT, WEB_PORT, WEB_HOST, VPN_INTERFACE, VPN_UPSTREAMS,
 from domain_store import DomainStore
 from route_manager import RouteManager
 from dns_server import DNSServer
-from wg_manager import WireGuardManager, available_upstreams, detect_tool
+from wg_manager import WireGuardManager, available_upstreams, detect_tool, load_upstream_extra
 from web_ui import app as web_app
 import web_ui
 
 running = True
+# Ссылка на DomainStore выставляется в main(): нужна signal_handler'у, чтобы
+# сохранить состояние доменов перед выходом (Docker присылает SIGTERM при рестарте).
+_store = None
 
 
 def signal_handler(signum, frame):
     global running
     print("\n[MAIN] Получен сигнал завершения...")
     running = False
+    # Без этого терялись последние last_seen/ttl/новые IP, а главное — не было
+    # гарантии, что файл цел на момент выхода. save() атомарен (.tmp + replace).
+    try:
+        if _store is not None:
+            _store.save()
+            print("[MAIN] domains.json сохранён")
+    except Exception as e:
+        print(f"[MAIN] Не удалось сохранить domains.json: {e}")
     sys.exit(0)
 
 
-# ------------------------- выбор upstream (сохраняется между запусками) -------------------------
-
+# ------------------------- выбор upstream (persist) -------------------------
 def load_state() -> dict:
     try:
         with open(UPSTREAM_STATE_FILE, "r") as f:
@@ -57,53 +66,65 @@ def save_state(**kw):
 
 
 def main():
-    print("=" * 50)
-    print("   DNS-VPN Gateway")
-    print("   Шлюз + DNS + VPN маршрутизация (WireGuard / AmneziaWG)")
-    print("=" * 50)
+    print("=" * 56)
+    print("   DNS-VPN Gateway (upstream: WireGuard / AmneziaWG)")
+    print("=" * 56)
 
     state = load_state()
     current_iface = state.get("interface") or VPN_INTERFACE
+    print(f"[MAIN] Доступные upstream'ы: {', '.join(VPN_UPSTREAMS)}")
+    print(f"[MAIN] Текущий upstream: {current_iface} (тип: {detect_tool(current_iface)})")
 
+    global _store
     store = DomainStore()
+    _store = store
     rm = RouteManager(interface=current_iface)
-    wg = WireGuardManager(interface=current_iface)
+    mgr = WireGuardManager(interface=current_iface)
 
     dns = DNSServer(store, rm)
-    web_ui.domain_store = store
-    web_ui.route_manager = rm
-    web_ui.wg_manager = wg
-    web_ui.dns_server = dns
 
+    # ---- функция переключения upstream (вызывается из веб-интерфейса) ----
     def switch_upstream(iface: str) -> dict:
-        """Переключить upstream на другой туннель (вызывается из веб-интерфейса)."""
         iface = (iface or "").strip()
         if not iface:
             return {"error": "Не указан интерфейс"}
         if iface not in VPN_UPSTREAMS:
-            return {"error": f"Интерфейс {iface} не разрешён "
-                             f"(VPN_UPSTREAMS: {', '.join(VPN_UPSTREAMS)})"}
+            return {"error": f"Интерфейс {iface} не разрешён (см. VPN_UPSTREAMS: {', '.join(VPN_UPSTREAMS)})"}
         new_mgr = WireGuardManager(interface=iface)
-        if not new_mgr.has_config():
-            return {"error": f"Нет конфига {new_mgr.config_path}"}
+        extras = load_upstream_extra()
+        ext_info = extras.get(iface) if isinstance(extras.get(iface), dict) else {}
         started = False
-        if not new_mgr.get_status()["up"]:
+        if not new_mgr.has_config():
+            # Внешний upstream (например tun vpn0 от Xray/VLESS): конфига
+            # /etc/wireguard/<iface>.conf нет, интерфейс поднимает свой сервис —
+            # шлюзу остаётся только перевести на него маршрутизацию.
+            if not new_mgr.get_status()["up"]:
+                hint = ext_info.get("hint") or "проверь внешний сервис, который поднимает интерфейс"
+                return {"error": f"Интерфейс {iface} не поднят — {hint}"}
+        elif not new_mgr.get_status()["up"]:
+            # поднимаем, если ещё не поднят
             ok, msg = new_mgr.start()
             started = ok
             print(f"[MAIN] Запуск {iface}: {msg}")
             if not ok:
                 return {"error": msg}
-        # quick-инструмент при AllowedIPs=0.0.0.0/0 ставит full-tunnel правила (3998/3999,
-        # для IPv6 — 32764/32765) + таблицу 51820 — снимаем, чтобы split не сломался
-        rm.disable_full_tunnel()
+        # переносим маршрутизацию на новый интерфейс
         report = rm.switch_interface(iface)
         save_state(interface=iface)
-        web_ui.wg_manager = new_mgr
+        # обновляем ссылки для веб-интерфейса
+        web_ui.vpn_manager = new_mgr
         web_ui.current_upstream = iface
-        report.update({"info": f"upstream = {iface} ({new_mgr.tool_label})", "started": started})
-        print(f"[MAIN] Переключение upstream: {report}")
+        # NAT/FORWARD для нового интерфейса
+        rm.setup_nft(iface)
+        report.update({"info": f"upstream = {iface} ({ext_info.get('tool_label') or new_mgr.tool_label})",
+                       "started": started})
+        print(f"[MAIN] Switch: {report}")
         return report
 
+    web_ui.domain_store = store
+    web_ui.route_manager = rm
+    web_ui.vpn_manager = mgr
+    web_ui.dns_server = dns
     web_ui.switch_upstream = switch_upstream
     web_ui.get_upstreams = lambda: available_upstreams(VPN_UPSTREAMS)
     web_ui.current_upstream = current_iface
@@ -113,31 +134,23 @@ def main():
 
     print(f"[MAIN] DNS-сервер на :{DNS_PORT}")
     print(f"[MAIN] Веб-интерфейс на http://{WEB_HOST}:{WEB_PORT}")
-    print(f"[MAIN] Доступные upstream: {', '.join(VPN_UPSTREAMS)}")
-    print(f"[MAIN] VPN интерфейс: {current_iface} (тип: {detect_tool(current_iface)})")
 
-    # Отключаем full-tunnel правила quick-инструмента (3998/3999 -> таблица 51820),
-    # из-за которых ВЕСЬ трафик уходит в VPN
-    rm.disable_full_tunnel()
-
+    # чистим full-tunnel правила quick-инструмента (если конфиг без Table=off)
+    mgr.disable_full_tunnel()
     rm.setup_policy_routing()
+    # форвардинг из LAN: Docker держит FORWARD policy drop, без этого у клиентов
+    # со шлюзом 192.168.0.99 нет интернета
+    rm.setup_lan_forward()
 
-    wg_up = False
-    if wg.has_config():
-        print(f"[MAIN] Конфиг {wg.tool_label} найден: {wg.config_path}")
-        wg_status = wg.get_status()
-        if wg_status["up"]:
-            wg_up = True
-            print(f"[MAIN] {wg.tool_label} {current_iface} активен")
-        else:
-            print(f"[MAIN] {wg.tool_label} {current_iface} не запущен")
+    if mgr.has_config():
+        st = mgr.get_status()
+        print(f"[MAIN] {mgr.tool_label} {current_iface}: "
+              + ("активен" if st["up"] else "не запущен"))
+        if st["up"]:
+            rm.setup_nft(current_iface)
     else:
-        print(f"[MAIN] Конфиг не найден ({wg.config_path})")
+        print(f"[MAIN] Конфиг не найден: {mgr.config_path}")
 
-    if wg_up:
-        rm.setup_nft(current_iface)
-
-    # Синхронизируем сохранённые IP при старте (только добавляем, не удаляем)
     managed_ips = set()
     for domain in store.list_domains():
         for ip in store.get_domain_ips(domain):
@@ -146,17 +159,33 @@ def main():
         print(f"[MAIN] Синхронизация {len(managed_ips)} IP в ipset...")
         rm.sync_routes(managed_ips, skip_deletes=True)
 
-    # Запускаем DNS
+    # Статические подсети (Telegram и т.п.) — маршрут нужен сразу, не дожидаясь DNS-запроса
+    static_nets = rm.get_static_routes()
+    if static_nets:
+        applied = rm.apply_static_routes()
+        print(f"[MAIN] Статические маршруты: {applied}/{len(static_nets)} подсетей "
+              f"через {rm.interface}")
+
     dns_thread = threading.Thread(target=dns.start, daemon=True)
     dns_thread.start()
-
-    # Даём DNS-серверу время запуститься, потом сразу резолвим домены
     time.sleep(2)
     print("[MAIN] Первоначальный ре-резолвинг доменов...")
     try:
         dns._refresh_all_managed()
     except Exception as e:
         print(f"[MAIN] Ошибка при первом ре-резолвинге: {e}")
+
+    def lan_watchdog():
+        """Сторож LAN-форвардинга: `docker`/`nft` перезапуски стирают таблицу filter,
+        и у клиентов со шлюзом 192.168.0.99 снова пропадает интернет — возвращаем правила."""
+        while running:
+            time.sleep(60)
+            try:
+                rm.setup_lan_forward()
+            except Exception as e:
+                print(f"[MAIN] LAN-watchdog: {e}")
+
+    threading.Thread(target=lan_watchdog, daemon=True).start()
 
     web_app.run(host=WEB_HOST, port=WEB_PORT, debug=False, use_reloader=False)
 

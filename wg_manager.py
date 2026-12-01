@@ -1,57 +1,16 @@
+import json
 import os
-import shutil
 import subprocess
+import shutil
 
-from config import IFACE_DIR as WG_CONFIG_DIR, VPN_TYPE
+from config import IFACE_DIR, VPN_TYPE, UPSTREAM_EXTRA_FILE
 
 # Где искать бинарники: AmneziaWG (amneziawg-tools) ставится в /usr/local/bin, WireGuard — в /usr/bin
 AWG_BIN_DIRS = ["/usr/local/bin", "/usr/bin", "/usr/sbin"]
 WG_BIN_DIRS = ["/usr/bin", "/usr/sbin", "/usr/local/bin"]
 
 # Параметры, по которым в конфиге узнаётся AmneziaWG (обфускация)
-AWG_KEYS = ("Jc", "Jmin", "Jmax", "S1", "S2", "S3", "S4", "H1", "H2", "H3", "H4",
-            "I1", "I2", "I3", "I4", "I5", "ContentPaddingAddition")
-
-WG_INTERFACE = None
-
-
-def _has_key(content: str, key: str) -> bool:
-    """Есть ли в конфиге строка-параметр с таким ключом (Table, AllowedIPs, …)."""
-    for line in content.splitlines():
-        if line.split("=", 1)[0].strip().lower() == key.lower():
-            return True
-    return False
-
-
-def ensure_table_off(content: str) -> str:
-    """Гарантировать `Table = off` в секции [Interface].
-
-    Шлюз сам управляет маршрутизацией (точечные маршруты + ipset/mark + таблица 100),
-    поэтому конфиг туннеля ОБЯЗАТЕЛЬНО должен быть с `Table = off`. Экспортированные
-    конфиги Amnezia/WireGuard обычно содержат `AllowedIPs = 0.0.0.0/0` и без `Table` —
-    тогда awg-quick сначала ставит full-tunnel правила (3998/3999 + таблица 51820,
-    для IPv6 — 32764/32765), и ВЕСЬ трафик малинки уходит в VPN.
-    """
-    if _has_key(content, "Table"):
-        return content
-    lines = content.splitlines()
-    out = []
-    inserted = False
-    for line in lines:
-        out.append(line)
-        if not inserted and line.strip().startswith("Address"):
-            out.append("Table = off")
-            inserted = True
-    if not inserted:  # нет Address — вставляем сразу после [Interface]
-        out = []
-        for line in lines:
-            out.append(line)
-            if not inserted and line.strip() == "[Interface]":
-                out.append("Table = off")
-                inserted = True
-    if not inserted:  # совсем нестандартный конфиг — пишем в начало
-        out.insert(0, "Table = off")
-    return "\n".join(out) + "\n"
+AWG_KEYS = ("Jc", "Jmin", "Jmax", "S1", "S2", "S3", "S4", "H1", "H2", "H3", "H4", "I1", "I2", "I3", "I4", "I5")
 
 
 def _find_binary(name, dirs):
@@ -76,13 +35,15 @@ def config_looks_like_awg(path: str) -> bool:
 
 
 def detect_tool(interface: str) -> str:
-    """Возвращает "awg" (AmneziaWG) или "wg" (WireGuard) для интерфейса."""
+    """Возвращает "awg" или "wg" для данного интерфейса."""
     if VPN_TYPE in ("awg", "wg"):
         return VPN_TYPE
     if interface.lower().startswith(("awg", "amnezia")):
         return "awg"
-    if config_looks_like_awg(os.path.join(WG_CONFIG_DIR, f"{interface}.conf")):
+    cfg = os.path.join(IFACE_DIR, f"{interface}.conf")
+    if config_looks_like_awg(cfg):
         return "awg"
+    # если интерфейс уже поднят как awg (виден awg show), тоже awg
     awg = _find_binary("awg", AWG_BIN_DIRS)
     if awg and interface:
         try:
@@ -95,12 +56,15 @@ def detect_tool(interface: str) -> str:
 
 
 class WireGuardManager:
-    """Управление туннелем: конфиг, старт/стоп, статус — WireGuard ИЛИ AmneziaWG."""
+    """Управление туннелем: конфиг, старт/стоп, статус (WireGuard ИЛИ AmneziaWG).
+
+    Имя класса оставлено для совместимости с web_ui/main.
+    """
 
     def __init__(self, interface="wg0", tool=None):
         self.interface = interface
         self.tool = (tool or detect_tool(interface)).lower()
-        self.config_path = os.path.join(WG_CONFIG_DIR, f"{interface}.conf")
+        self.config_path = os.path.join(IFACE_DIR, f"{interface}.conf")
         if self.tool == "awg":
             self.show_bin = _find_binary("awg", AWG_BIN_DIRS) or "awg"
             self.quick_bin = _find_binary("awg-quick", AWG_BIN_DIRS) or "awg-quick"
@@ -110,12 +74,11 @@ class WireGuardManager:
             self.quick_bin = _find_binary("wg-quick", WG_BIN_DIRS) or "wg-quick"
             self.userspace_bin = _find_binary("wireguard-go", WG_BIN_DIRS) or "wireguard-go"
 
-    @property
-    def tool_label(self) -> str:
-        return "AmneziaWG" if self.tool == "awg" else "WireGuard"
-
-    def _run(self, cmd: list, timeout=20) -> tuple:
+    # ---------- служебное ----------
+    def _run(self, cmd: list, timeout=20, check=True) -> tuple:
+        """Выполнить команду. `check` принимается для совместимости (rc возвращается всегда)."""
         env = dict(os.environ)
+        # awg-quick (userspace) ищет реализацию в PATH
         env["PATH"] = "/usr/local/bin:" + env.get("PATH", "/usr/bin:/bin")
         try:
             result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
@@ -125,6 +88,11 @@ class WireGuardManager:
         except FileNotFoundError:
             return "", "Command not found", -2
 
+    @property
+    def tool_label(self) -> str:
+        return "AmneziaWG" if self.tool == "awg" else "WireGuard"
+
+    # ---------- конфиг ----------
     def has_config(self) -> bool:
         return os.path.exists(self.config_path)
 
@@ -138,30 +106,28 @@ class WireGuardManager:
         return "# Конфиг не найден"
 
     def save_config(self, content: str) -> tuple:
-        os.makedirs(WG_CONFIG_DIR, exist_ok=True)
+        os.makedirs(IFACE_DIR, exist_ok=True)
         if "[Interface]" not in content:
             return False, "Конфиг должен содержать секцию [Interface]"
         if "PrivateKey" not in content:
             return False, "В секции [Interface] должен быть PrivateKey"
-        # Конфиг для шлюза всегда с Table = off (иначе quick-инструмент уводит весь трафик в VPN)
-        content = ensure_table_off(content)
         try:
             with open(self.config_path, "w") as f:
                 f.write(content)
             os.chmod(self.config_path, 0o600)
-            # конфиг мог стать AWG-конфигом — пере-определяем тип
+            # тип мог измениться (прислали AWG-конфиг) — пере-определяем
             self.tool = detect_tool(self.interface)
             return True, None
         except IOError as e:
             return False, f"Ошибка записи: {e}"
 
+    # ---------- статус ----------
     def get_status(self) -> dict:
         stdout, stderr, rc = self._run(["ip", "link", "show", self.interface])
         if rc != 0:
             return {"up": False, "has_config": self.has_config(), "interface": self.interface,
                     "tool": self.tool, "tool_label": self.tool_label,
-                    "error": "Интерфейс не найден", "detail": {},
-                    "routes": [], "routes_count": 0, "default_via_wg": False}
+                    "error": "Интерфейс не найден", "detail": {}, "routes": [], "routes_count": 0}
         is_up = "state UP" in stdout or "state UNKNOWN" in stdout
         detail = {}
         wg_out, wg_err, wg_rc = self._run([self.show_bin, "show", self.interface])
@@ -192,6 +158,27 @@ class WireGuardManager:
             "routes_count": len(routes)
         }
 
+    # ---------- запуск/остановка ----------
+    def start(self) -> tuple:
+        if not self.has_config():
+            return False, f"Нет конфигурации ({self.config_path})"
+        status = self.get_status()
+        if status["up"]:
+            return True, f"{self.interface} уже запущен"
+        # 1) штатный quick (для awg — awg-quick с userspace amneziawg-go)
+        stdout, stderr, rc = self._run([self.quick_bin, "up", self.config_path], timeout=30)
+        if rc == 0:
+            return True, f"{self.interface} запущен ({self.tool_label} quick)"
+        # 2) фоллбэк: userspace-реализация + setconf
+        ustdout, ustderr, urc = self._run([self.userspace_bin, self.interface])
+        if urc == 0:
+            self._run([self.show_bin, "setconf", self.interface, self.config_path])
+            self._run(["ip", "link", "set", self.interface, "up"])
+            self._run(["ip", "address", "add",
+                       self._addr_from_config(), "dev", self.interface], timeout=10)
+            return True, f"{self.interface} запущен (userspace: {os.path.basename(self.userspace_bin)})"
+        return False, f"Ошибка запуска: {stderr or ustderr}"
+
     def _addr_from_config(self) -> str:
         try:
             with open(self.config_path) as f:
@@ -201,26 +188,6 @@ class WireGuardManager:
         except (IOError, OSError):
             pass
         return ""
-
-    def start(self) -> tuple:
-        """Поднять туннель (quick-инструмент, при неудаче — userspace-реализация)."""
-        if not self.has_config():
-            return False, f"Нет конфигурации ({self.config_path})"
-        if self.get_status()["up"]:
-            return True, f"{self.interface} уже запущен"
-        stdout, stderr, rc = self._run([self.quick_bin, "up", self.config_path], timeout=30)
-        if rc == 0:
-            return True, f"{self.interface} запущен ({self.tool_label})"
-        # фоллбэк: userspace (amneziawg-go / wireguard-go) + setconf
-        ustdout, ustderr, urc = self._run([self.userspace_bin, self.interface])
-        if urc == 0:
-            self._run([self.show_bin, "setconf", self.interface, self.config_path])
-            self._run(["ip", "link", "set", self.interface, "up"])
-            addr = self._addr_from_config()
-            if addr:
-                self._run(["ip", "address", "add", addr, "dev", self.interface])
-            return True, f"{self.interface} запущен (userspace {os.path.basename(self.userspace_bin)})"
-        return False, f"Ошибка запуска: {stderr or ustderr}"
 
     def stop(self) -> tuple:
         stdout, stderr, rc = self._run([self.quick_bin, "down", self.config_path], timeout=30)
@@ -259,33 +226,78 @@ class WireGuardManager:
             return stdout.strip()
         return ""
 
+    def disable_full_tunnel(self):
+        """Убрать правила «весь трафик в туннель», которые добавляет quick-инструмент
+        (wg-quick/awg-quick при AllowedIPs=0.0.0.0/0: правила 3998/3999 → таблица 51820).
+        Если в конфиге стоит `Table = off`, правил нет и функция ничего не делает."""
+        removed = 0
+        try:
+            out, _, rc = self._run(["ip", "rule", "show"])
+            if rc == 0:
+                for line in out.splitlines():
+                    if "51820" in line or "suppress_prefixlength" in line:
+                        parts = line.split()
+                        if parts and parts[0].endswith(":"):
+                            prio = parts[0].rstrip(":")
+                            if self._run(["ip", "rule", "del", "priority", prio], check=False)[2] == 0:
+                                removed += 1
+        except Exception as e:
+            print(f"[WG] Ошибка отключения full-tunnel: {e}")
+        self._run(["ip", "route", "flush", "table", "51820"], check=False)
+        self._run(["ip", "route", "del", "default", "dev", self.interface], check=False)
+        if removed:
+            print(f"[WG] Full-tunnel правила убраны: {removed}")
+
+
+def load_upstream_extra() -> dict:
+    """Подписи для внешних upstream'ов (интерфейсов, которыми шлюз не управляет).
+
+    Читается из UPSTREAM_EXTRA_FILE (JSON). Пример:
+      {"vpn0": {"tool_label": "VLESS (tun)", "endpoint": "177.3.221.161:443",
+                "note": "Xray VLESS+Reality, интерфейс поднимает systemd",
+                "hint": "systemctl status xray-vless-tun"}}
+    Файла нет / битый JSON — пустой словарь (ничего не ломается).
+    """
+    try:
+        with open(UPSTREAM_EXTRA_FILE, "r") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
 
 def available_upstreams(extra=()) -> list:
-    """Доступные upstream'ы: конфиги из IFACE_DIR + явно перечисленные в VPN_UPSTREAMS."""
+    """Список доступных upstream'ов: из каталога конфигов + явно перечисленные.
+
+    Возвращает список словарей: interface, tool, tool_label, has_config, up, endpoint, handshake,
+    external (интерфейсом управляет внешний сервис, напр. tun vpn0 от Xray/VLESS), note.
+    """
     names = set()
-    if os.path.isdir(WG_CONFIG_DIR):
-        for fn in os.listdir(WG_CONFIG_DIR):
-            if fn.endswith(".conf"):
-                names.add(fn[:-5])
+    for fn in sorted(os.listdir(IFACE_DIR)) if os.path.isdir(IFACE_DIR) else []:
+        if fn.endswith(".conf"):
+            names.add(fn[:-5])
     names.update(extra)
 
+    extras = load_upstream_extra()
     result = []
     for name in sorted(names):
         mgr = WireGuardManager(name)
         st = mgr.get_status()
         endpoint = ""
-        for line in mgr.get_config().splitlines():
+        handshake = ""
+        # у пиров есть endpoint/latest handshake — берём первый
+        cfg = mgr.get_config()
+        for line in cfg.splitlines():
             if line.strip().startswith("Endpoint"):
                 endpoint = line.split("=", 1)[1].strip()
                 break
-        handshake = ""
         hs_out, _, rc = mgr._run([mgr.show_bin, "show", mgr.interface])
         if rc == 0:
             for line in hs_out.splitlines():
                 if "latest handshake" in line:
                     handshake = line.split(":", 1)[1].strip()
                     break
-        result.append({
+        item = {
             "interface": name,
             "tool": mgr.tool,
             "tool_label": mgr.tool_label,
@@ -293,5 +305,14 @@ def available_upstreams(extra=()) -> list:
             "up": st.get("up", False),
             "endpoint": endpoint,
             "handshake": handshake,
-        })
+        }
+        # external: конфига /etc/wireguard/<iface>.conf нет — интерфейс поднимает
+        # внешний сервис (например tun vpn0 от Xray/VLESS), шлюз только маршрутизирует
+        item["external"] = not item["has_config"]
+        ext = extras.get(name)
+        if isinstance(ext, dict):
+            for key in ("tool_label", "endpoint", "note", "hint"):
+                if ext.get(key):
+                    item[key] = ext[key]
+        result.append(item)
     return result

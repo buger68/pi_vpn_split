@@ -1,22 +1,64 @@
+version: "3.9"
+
 services:
-  # DNS-VPN Gateway: DNS upstream + точечная маршрутизация через WG
+  # DNS-VPN Gateway: DNS upstream + точечная маршрутизация через туннель.
+  # Upstream может быть WireGuard (wg0) или AmneziaWG (awg1) — переключается в веб-интерфейсе
+  # (кнопки на главной странице) или через API POST /api/vpn/switch {"interface":"awg1"}.
   dns-vpn-gateway:
-    image: ghcr.io/buger68/pi_vpn_split:latest
-    # build: .   # раскомментируй для локальной сборки
+    build: .
+    # image: ghcr.io/buger68/dns_vpn_gateway:latest   # если используете готовый образ
     container_name: dns-vpn-gateway
     network_mode: host
     privileged: true
+    cap_add:
+      - NET_ADMIN
+      - SYS_MODULE
     environment:
-      - DNS_PORT=5353
+      - DNS_PORT=5354
+      - UPSTREAM_DNS=9.9.9.9
       - WEB_PORT=3001
       - WEB_HOST=0.0.0.0
-      - VPN_INTERFACE=wg0
+      # upstream по умолчанию и список разрешённых для переключения
+      # wg0 — WireGuard, awg1 — AmneziaWG, vpn0 — внешний tun от Xray/VLESS
+      # (vpn0 поднимает systemd-сервис xray-vless-tun, шлюз только маршрутизирует)
+      - VPN_INTERFACE=vpn0
+      - VPN_UPSTREAMS=wg0,awg1,vpn0
+      # auto | wg | awg (обычно auto: определяем по имени/конфигу)
+      - VPN_TYPE=auto
+      - UPSTREAM_STATE_FILE=/app/upstream.json
+      # управляемые домены: каталог (а не файл!) — save() пишет атомарно (.tmp + os.replace),
+      # replace поверх точки монтирования отдельного файла даёт EBUSY
+      - DATA_FILE=/app/data/domains.json
+      # подписи для внешних upstream'ов (интерфейсов, которыми шлюз не управляет)
+      - UPSTREAM_EXTRA_FILE=/app/upstream-extra.json
+      # статические CIDR-маршруты в туннель (без DNS): Telegram ходит на зашитые в клиент IP
+      - STATIC_ROUTES_FILE=/app/static-routes.json
+      # LAN-шлюз: клиенты с шлюзом 192.168.0.99 не получают интернет, если не разрешить
+      # forward (Docker держит FORWARD policy drop) — шлюз создаёт цепочку lan_forward
+      - LAN_FORWARD_ENABLED=1
+      - LAN_IFACE=eth0
+      - LAN_NET=192.168.0.0/24
+      # WG_CONFIG можно передать через .env файл (только для WireGuard)
+      # WG_CONFIG=...
     volumes:
-      - ./domains.json:/app/domains.json
+      # конфиги туннелей: wg0.conf (WireGuard) и awg1.conf (AmneziaWG) — общий каталог
       - /etc/wireguard:/etc/wireguard
+      # выбранный upstream (переживает перезапуск)
+      - ./upstream.json:/app/upstream.json
+      # каталог данных: domains.json пишется атомарно (.tmp + os.replace), поэтому
+      # монтируется КАТАЛОГ, а не отдельный файл (иначе EBUSY на replace)
+      - ./data:/app/data
+      - ./upstream-extra.json:/app/upstream-extra.json
+      # статические подсети (Telegram и т.п.) — файл на хосте, правится из веб-интерфейса
+      - ./static-routes.json:/app/static-routes.json
     restart: unless-stopped
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
 
-  # AdGuard Home: DNS-фильтрация (на порту :53, веб на :3000)
+  # AdGuard Home: DNS-фильтрация (порт :53, веб на :3000)
   adguard-home:
     image: adguard/adguardhome:latest
     container_name: adguard-home
@@ -24,8 +66,12 @@ services:
     cap_add:
       - NET_ADMIN
       - NET_RAW
-      - NET_BIND_SERVICE
     volumes:
       - ./adguard-work:/opt/adguardhome/work
       - ./adguard-conf:/opt/adguardhome/conf
     restart: unless-stopped
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"

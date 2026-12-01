@@ -6,6 +6,8 @@ venv/
 
 # Docker
 .env
+adguard-work/
+adguard-conf/
 
 # Data
 domains.json
@@ -17,6 +19,12 @@ domains.json
 # OS
 .DS_Store
 Thumbs.db
+
+# Backup/temp files
+*.bak
+*.bak-*
+*.orig
+*.rej
 
 # AI Prompts (local development context)
 .gcprompts/

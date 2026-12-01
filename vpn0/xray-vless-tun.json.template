@@ -1,0 +1,18 @@
+{
+  "log": {"loglevel": "warning"},
+  "inbounds": [
+    {"protocol": "tun", "tag": "tun-in",
+     "settings": {"name": "vpn0", "mtu": 1420, "gateway": ["10.99.0.1/30"], "autoOutboundsInterface": "auto"}}
+  ],
+  "outbounds": [
+    {"protocol": "vless", "tag": "vless-out",
+     "settings": {"vnext": [{"address": "0.0.0.0", "port": 443,
+                             "users": [{"id": "", "encryption": "none", "flow": "xtls-rprx-vision"}]}]},
+     "streamSettings": {"network": "tcp", "security": "reality",
+                        "realitySettings": {"show": false, "fingerprint": "chrome",
+                                            "serverName": "", "publicKey": "", "shortId": ""}}},
+    {"protocol": "freedom", "tag": "direct"}
+  ],
+  "routing": {"domainStrategy": "AsIs",
+              "rules": [{"type": "field", "inboundTag": ["tun-in"], "outboundTag": "vless-out"}]}
+}
