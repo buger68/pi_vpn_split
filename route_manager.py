@@ -215,6 +215,21 @@ class RouteManager:
         with self._lock:
             return sorted(list(self.active_ips))
 
+    def resync_active_routes(self) -> set:
+        """Пересобрать `active_ips` по фактическим маршрутам интерфейса.
+
+        Нужно после пересоздания интерфейса quick-инструментом (`awg-quick down/up`):
+        ядро удаляет все маршруты вместе с устройством, а в памяти процесса они остались
+        «добавленными» — из-за этого sync_routes() считал, что добавлять нечего.
+        Маршруты-префиксы (кроме /32) не берём: они не наши и удалять их нельзя.
+        """
+        actual = {r for r in self.get_current_routes_from_system()
+                  if r != "default" and ("/" not in r or r.endswith("/32"))}
+        with self._lock:
+            self.active_ips = set(actual)
+        print(f"[ROUTE] Фактических маршрутов на {self.interface}: {len(self.active_ips)}")
+        return self.active_ips
+
     # ------------------- статические CIDR-маршруты -------------------
     def apply_static_routes(self) -> int:
         """(Пере)применить подсети в маршруты и ipset. Возвращает число применённых.

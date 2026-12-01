@@ -16,6 +16,7 @@ domain_store: DomainStore = None
 route_manager: RouteManager = None
 wg_manager: WireGuardManager = None
 switch_upstream = None      # функция из main: переключить upstream (wg0 <-> awg1)
+resync_routes = None        # функция из main: пере-применить точечные маршруты
 get_upstreams = None        # функция из main: список доступных интерфейсов
 current_upstream = None     # текущий выбранный интерфейс
 
@@ -413,6 +414,15 @@ def api_vpn_switch():
     if isinstance(result, dict) and result.get("error"):
         return jsonify(result), 400
     return jsonify({"status": "ok", **result})
+
+
+@app.route("/api/vpn/resync", methods=["POST"])
+def api_vpn_resync():
+    """Пере-применить точечные маршруты (вызывается после пересоздания внешнего tun)."""
+    if resync_routes is None:
+        return jsonify({"error": "Ре-синхронизация недоступна"}), 500
+    result = resync_routes()
+    return jsonify({"status": "ok", **(result or {})})
 
 
 @app.route("/api/vpn/<string:action>", methods=["POST"])

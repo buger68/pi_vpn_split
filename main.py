@@ -84,6 +84,23 @@ def main():
     dns = DNSServer(store, rm)
 
     # ---- функция переключения upstream (вызывается из веб-интерфейса) ----
+    def resync_routes() -> dict:
+        """Пере-применить точечные маршруты для текущего upstream.
+
+        Нужно, когда внешний интерфейс (tun `vpn0`) пересоздали: ядро удалило маршруты
+        вместе с интерфейсом, а в памяти шлюза они остались «добавленными».
+        Пере-собираем active_ips по факту и заново синхронизируем IP управляемых доменов.
+        """
+        rm.resync_active_routes()
+        ips = set()
+        for domain in store.list_domains():
+            for ip in store.get_domain_ips(domain):
+                ips.add(ip)
+        rm.sync_routes(ips)
+        rm.setup_nft(rm.interface)
+        print(f"[MAIN] Маршруты пере-применены для {rm.interface}: {len(ips)} IP")
+        return {"interface": rm.interface, "routes": len(ips)}
+
     def switch_upstream(iface: str) -> dict:
         iface = (iface or "").strip()
         if not iface:
@@ -113,6 +130,7 @@ def main():
         save_state(interface=iface)
         # обновляем ссылки для веб-интерфейса
         web_ui.vpn_manager = new_mgr
+        web_ui.wg_manager = new_mgr
         web_ui.current_upstream = iface
         # NAT/FORWARD для нового интерфейса
         rm.setup_nft(iface)
@@ -124,8 +142,10 @@ def main():
     web_ui.domain_store = store
     web_ui.route_manager = rm
     web_ui.vpn_manager = mgr
+    web_ui.wg_manager = mgr
     web_ui.dns_server = dns
     web_ui.switch_upstream = switch_upstream
+    web_ui.resync_routes = resync_routes
     web_ui.get_upstreams = lambda: available_upstreams(VPN_UPSTREAMS)
     web_ui.current_upstream = current_iface
 
