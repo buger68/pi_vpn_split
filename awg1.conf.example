@@ -1,0 +1,31 @@
+# AmneziaWG client "pi-awg" (резервный upstream awg1).
+# Скопируйте в /etc/wireguard/awg1.conf и подставьте реальные ключи:
+#   sudo install -m 600 awg1.conf.example /etc/wireguard/awg1.conf
+#
+# Клиент заведён на VPS (inbound awg-46915, UDP 46915). Ключи в репозитории не хранятся.
+# ВАЖНО: Table = off — маршрутизацией управляет шлюз (pi_vpn_split), awg-quick
+# не должен включать full-tunnel.
+
+[Interface]
+PrivateKey = <CLIENT_PRIVATE_KEY>
+Address = 10.8.1.7/32
+MTU = 1420
+Table = off
+
+# Параметры обфускации AmneziaWG должны совпадать с сервером (inbound awg-46915):
+# Jc = <JC>
+# Jmin = <JMIN>
+# Jmax = <JMAX>
+# S1 = <S1>
+# S2 = <S2>
+# H1 = <H1>
+# H2 = <H2>
+# H3 = <H3>
+# H4 = <H4>
+
+[Peer]
+PublicKey = <SERVER_PUBLIC_KEY>
+PresharedKey = <PRESHARED_KEY>
+Endpoint = 177.3.221.161:46915
+AllowedIPs = 0.0.0.0/0
+PersistentKeepalive = 25

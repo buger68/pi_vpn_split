@@ -38,11 +38,28 @@ services:
       - LAN_FORWARD_ENABLED=1
       - LAN_IFACE=eth0
       - LAN_NET=192.168.0.0/24
+      # auto-failover: VLESS tun vpn0 -> AmneziaWG awg1 -> назад
+      - FAILOVER_ENABLED=1
+      - FAILOVER_PRIMARY=vpn0
+      - FAILOVER_SECONDARY=awg1
+      - FAILOVER_INTERVAL=30
+      - FAILOVER_FAIL_THRESHOLD=3
+      - FAILOVER_OK_THRESHOLD=3
+      - FAILOVER_COOLDOWN=300
+      - FAILOVER_PROBE_IP=1.1.1.1
+      - FAILOVER_PROBE_PORT=443
+      - FAILOVER_PROBE_TIMEOUT=5
+      - FAILOVER_PROBE_TLS=1
+      - FAILOVER_PROBE_MODE=bind
+      - FAILOVER_STARTUP_GRACE=60
+      - FAILOVER_DRY_RUN=0
       # WG_CONFIG можно передать через .env файл (только для WireGuard)
       # WG_CONFIG=...
     volumes:
       # конфиги туннелей: wg0.conf (WireGuard) и awg1.conf (AmneziaWG) — общий каталог
       - /etc/wireguard:/etc/wireguard
+      # бинарники AmneziaWG (aarch64): amneziawg-go, awg, awg-quick
+      - /opt/amneziawg:/opt/amneziawg:ro
       # выбранный upstream (переживает перезапуск)
       - ./upstream.json:/app/upstream.json
       # каталог данных: domains.json пишется атомарно (.tmp + os.replace), поэтому

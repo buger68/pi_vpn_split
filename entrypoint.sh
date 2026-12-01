@@ -3,6 +3,9 @@ set -e
 
 echo "=== DNS-VPN Gateway Entrypoint ==="
 
+# AmneziaWG-бинарники с хоста (Pi, aarch64): amneziawg-go, awg, awg-quick
+export PATH="/opt/amneziawg:/usr/local/bin:$PATH"
+
 # IP forwarding (нужен для NAT)
 sysctl -w net.ipv4.ip_forward=1 > /dev/null 2>&1 || true
 
@@ -35,7 +38,7 @@ if [ -f "$CONF" ]; then
         echo "[entrypoint] ${IFACE} уже поднят"
     else
         echo "[entrypoint] $TOOL up $CONF"
-        PATH="/usr/local/bin:$PATH" $TOOL up "$CONF" 2>&1 || echo "[entrypoint] предупреждение: $TOOL up не удался"
+        $TOOL up "$CONF" 2>&1 || echo "[entrypoint] предупреждение: $TOOL up не удался"
     fi
     # чистим full-tunnel правила quick-инструмента (весь трафик в туннель нам не нужен)
     for p in 4999 4998 3999 3998; do ip rule del priority "$p" 2>/dev/null || true; done

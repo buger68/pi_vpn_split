@@ -5,8 +5,9 @@ import shutil
 
 from config import IFACE_DIR, VPN_TYPE, UPSTREAM_EXTRA_FILE
 
-# Где искать бинарники: AmneziaWG (amneziawg-tools) ставится в /usr/local/bin, WireGuard — в /usr/bin
-AWG_BIN_DIRS = ["/usr/local/bin", "/usr/bin", "/usr/sbin"]
+# Где искать бинарники: AmneziaWG (amneziawg-tools) ставится в /usr/local/bin, WireGuard — в /usr/bin.
+# /opt/amneziawg — смонтированные с хоста (Pi, aarch64) бинарники amneziawg-go/awg/awg-quick.
+AWG_BIN_DIRS = ["/opt/amneziawg", "/usr/local/bin", "/usr/bin", "/usr/sbin"]
 WG_BIN_DIRS = ["/usr/bin", "/usr/sbin", "/usr/local/bin"]
 
 # Параметры, по которым в конфиге узнаётся AmneziaWG (обфускация)
@@ -16,7 +17,7 @@ AWG_KEYS = ("Jc", "Jmin", "Jmax", "S1", "S2", "S3", "S4", "H1", "H2", "H3", "H4"
 def _find_binary(name, dirs):
     for d in dirs:
         p = os.path.join(d, name)
-        if os.path.exists(p):
+        if os.path.isfile(p) and os.access(p, os.X_OK):
             return p
     return shutil.which(name)
 
@@ -78,8 +79,8 @@ class WireGuardManager:
     def _run(self, cmd: list, timeout=20, check=True) -> tuple:
         """Выполнить команду. `check` принимается для совместимости (rc возвращается всегда)."""
         env = dict(os.environ)
-        # awg-quick (userspace) ищет реализацию в PATH
-        env["PATH"] = "/usr/local/bin:" + env.get("PATH", "/usr/bin:/bin")
+        # awg-quick (userspace) ищет реализацию в PATH; /opt/amneziawg — монтирование с хоста
+        env["PATH"] = "/opt/amneziawg:/usr/local/bin:" + env.get("PATH", "/usr/bin:/bin")
         try:
             result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
             return result.stdout, result.stderr, result.returncode
@@ -169,6 +170,10 @@ class WireGuardManager:
         stdout, stderr, rc = self._run([self.quick_bin, "up", self.config_path], timeout=30)
         if rc == 0:
             return True, f"{self.interface} запущен ({self.tool_label} quick)"
+        # quick мог вернуть ошибку уже после частичного подъёма (ip link up, адрес добавлен),
+        # а падение было на маршрутах/NAT: перепроверяем интерфейс, прежде чем идти в фоллбэк
+        if self.get_status()["up"]:
+            return True, f"{self.interface} поднят ({self.tool_label} quick вернул ошибку, но интерфейс активен)"
         # 2) фоллбэк: userspace-реализация + setconf
         ustdout, ustderr, urc = self._run([self.userspace_bin, self.interface])
         if urc == 0:
