@@ -13,10 +13,12 @@
       Endpoint `177.3.221.161:46915`) на Pi (старый в `.bak`). Проверено: switch `vpn0→awg1` → handshake,
       YouTube `204×3`, full-tunnel нет; возврат на `vpn0` → `204×3`. (Персистентность в контейнере —
       volume `/opt/amneziawg` — вносится в compose в рамках Ф3/деплоя.)
-- [~] Ф3. Auto-failover: `failover.py` + `/api/vpn/failover` + UI + тесты; probe = TLS через
-      `SO_BINDTODEVICE` (TCP-connect через tun локальный, не годится). Реализуется `implementer`.
-- [ ] Ф4. Проверка: dry-run, затем реальное `vpn0→awg1→vpn0`, YouTube/egress, нет full-tunnel.
-- [ ] Ф5. Коммит + push `origin main`.
+- [x] Ф3. Auto-failover: `failover.py` (probe = TLS через `SO_BINDTODEVICE`) + `/api/vpn/failover`
+      + UI + тесты. Реализовано, **80 тестов OK**, ревью пройдено (P1 fallback с мёртвого secondary исправлен).
+- [~] Ф4. Проверка: проба валидирована на Pi (`vpn0` up→True, `awg1` down→False), ручной
+      `vpn0→awg1→vpn0` — YouTube 204. **Деплой на прод отложен по решению пользователя** (01.12):
+      auto-цикл на проде не запускался, прод работает на старом коде.
+- [x] Ф5. Коммит + push `origin main` — `1a3f190` (репо реконсилирован + failover + awg + docs).
 - [x] Ф6 (design-only). Заметка HydraRoute как источник маршрутов — `docs/superpowers/specs/2026-12-01-hydraroute-route-source-design.md`.
 
 **Гарантии:** VLESS inbound 1 и конфиги не трогаем; всё аддитивно; при деплое сначала dry-run.
