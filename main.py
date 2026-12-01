@@ -34,6 +34,8 @@ running = True
 _store = None
 # Ссылка на FailoverController: останавливаем поток при завершении.
 _failover = None
+# upstream.json пишется из main.switch_upstream и из failover-потока (cooldown).
+_state_lock = threading.Lock()
 
 
 def signal_handler(signum, frame):
@@ -66,16 +68,32 @@ def load_state() -> dict:
 
 
 def save_state(**kw):
-    state = load_state()
-    state.update(kw)
-    try:
-        d = os.path.dirname(UPSTREAM_STATE_FILE)
-        if d:
-            os.makedirs(d, exist_ok=True)
-        with open(UPSTREAM_STATE_FILE, "w") as f:
-            json.dump(state, f, ensure_ascii=False, indent=2)
-    except Exception as e:
-        print(f"[MAIN] Не смог сохранить состояние upstream: {e}")
+    """Обновить upstream.json. Вызывается из двух потоков: lock + atomic replace."""
+    with _state_lock:
+        state = load_state()
+        state.update(kw)
+        tmp = f"{UPSTREAM_STATE_FILE}.tmp"
+        try:
+            d = os.path.dirname(UPSTREAM_STATE_FILE)
+            if d:
+                os.makedirs(d, exist_ok=True)
+            with open(tmp, "w") as f:
+                json.dump(state, f, ensure_ascii=False, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            try:
+                os.replace(tmp, UPSTREAM_STATE_FILE)
+            except OSError:
+                # upstream.json может быть single-file bind-mount: rename поверх
+                # точки монтирования даёт EBUSY — пишем на месте под тем же lock
+                with open(UPSTREAM_STATE_FILE, "w") as f:
+                    json.dump(state, f, ensure_ascii=False, indent=2)
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+        except Exception as e:
+            print(f"[MAIN] Не смог сохранить состояние upstream: {e}")
 
 
 def main():
@@ -136,8 +154,8 @@ def main():
             if not new_mgr.get_status()["up"]:
                 hint = ext_info.get("hint") or "проверь внешний сервис, который поднимает интерфейс"
                 return {"error": f"Интерфейс {iface} не поднят — {hint}"}
-        elif not new_mgr.get_status()["up"]:
-            # поднимаем, если ещё не поднят
+        elif not new_mgr.get_status()["up"] or not new_mgr.config_applied():
+            # поднимаем (или доводим до применения конфиг), если iface мёртв/не настроен
             ok, msg = new_mgr.start()
             started = ok
             print(f"[MAIN] Запуск {iface}: {msg}")
@@ -163,6 +181,9 @@ def main():
     # ---- auto-failover (primary VLESS vpn0 -> secondary AmneziaWG awg1) ----
     if FAILOVER_PRIMARY == FAILOVER_SECONDARY:
         print(f"[MAIN] Failover выключен: FAILOVER_PRIMARY == FAILOVER_SECONDARY ({FAILOVER_PRIMARY})")
+    elif FAILOVER_PRIMARY not in VPN_UPSTREAMS:
+        print(f"[MAIN] Failover выключен: {FAILOVER_PRIMARY} нет в VPN_UPSTREAMS "
+              f"({', '.join(VPN_UPSTREAMS)})")
     elif FAILOVER_SECONDARY not in VPN_UPSTREAMS:
         print(f"[MAIN] Failover выключен: {FAILOVER_SECONDARY} нет в VPN_UPSTREAMS "
               f"({', '.join(VPN_UPSTREAMS)})")

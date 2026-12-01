@@ -213,12 +213,22 @@ class TestSwitchBack(unittest.TestCase):
         self.assertEqual(self.env.switch_calls, [])
         self.assertEqual(self.env.current, "awg1")
 
-    def test_no_return_on_secondary_flap(self):
+    def test_returns_when_secondary_dead_and_primary_healthy(self):
+        """Мёртвый secondary не должен удерживать трафик: возвращаемся на primary."""
         self.env.probe_result["awg1"] = False
+        results = [self.fo.check_once() for _ in range(3)]
+        self.assertTrue(results[-1]["switched"])
+        self.assertEqual(self.env.switch_calls, ["vpn0"])
+        self.assertEqual(self.env.current, "vpn0")
+
+    def test_stays_on_secondary_when_both_dead(self):
+        self.env.probe_result["awg1"] = False
+        self.env.probe_result["vpn0"] = False
         for _ in range(5):
             res = self.fo.check_once()
         self.assertEqual(res["action"], "secondary_down")
         self.assertEqual(self.env.switch_calls, [])
+        self.assertEqual(self.env.current, "awg1")
 
 
 class TestCooldown(unittest.TestCase):

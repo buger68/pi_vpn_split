@@ -429,6 +429,25 @@ def api_vpn_resync():
 
 # ===== API: Auto-failover =====
 
+_TRUE_STRINGS = ("1", "true", "yes", "on")
+_FALSE_STRINGS = ("0", "false", "no", "off")
+
+
+def _parse_bool(value):
+    """Строгий bool: True/False, 1/0, "1"/"0"/"true"/"false"/"yes"/"no"/"on"/"off"."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        v = value.strip().lower()
+        if v in _TRUE_STRINGS:
+            return True
+        if v in _FALSE_STRINGS:
+            return False
+    raise ValueError(f"ожидается bool, получено {value!r}")
+
+
 @app.route("/api/vpn/failover", methods=["GET"])
 def api_failover_status():
     if failover is None:
@@ -443,11 +462,20 @@ def api_failover_config():
         return jsonify({"error": "Failover недоступен (проверьте FAILOVER_* и VPN_UPSTREAMS)"}), 500
     if failover_hard_disabled:
         return jsonify({"error": "Failover отключён настройкой FAILOVER_ENABLED=0"}), 409
-    data = request.get_json(silent=True) or {}
-    if "enabled" in data:
-        failover.set_enabled(bool(data["enabled"]))
-    if "dry_run" in data:
-        failover.set_dry_run(bool(data["dry_run"]))
+    data = request.get_json(silent=True)
+    if data is None:
+        data = {}
+    if not isinstance(data, dict):
+        return jsonify({"error": "Ожидается JSON-объект"}), 400
+    try:
+        enabled = _parse_bool(data["enabled"]) if "enabled" in data else None
+        dry_run = _parse_bool(data["dry_run"]) if "dry_run" in data else None
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    if enabled is not None:
+        failover.set_enabled(enabled)
+    if dry_run is not None:
+        failover.set_dry_run(dry_run)
     return jsonify({"status": "ok", **failover.status()})
 
 
@@ -456,6 +484,8 @@ def api_failover_check():
     """Одна проверка прямо сейчас (не дожидаясь интервала)."""
     if failover is None:
         return jsonify({"error": "Failover недоступен (проверьте FAILOVER_* и VPN_UPSTREAMS)"}), 500
+    if failover_hard_disabled:
+        return jsonify({"error": "Failover отключён настройкой FAILOVER_ENABLED=0"}), 409
     result = failover.check_once()
     return jsonify({"status": "ok", "result": result, "state": failover.status()})
 

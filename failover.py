@@ -8,6 +8,10 @@ get_current, start_iface, prepare_iface, state_get/set, clock/mono, logger), п�
 локально терминируется Xray (~0.1 мс) и не отражает здоровье туннеля. Поэтому по
 умолчанию делается TLS-handshake внутри сокета, привязанного к интерфейсу
 (SO_BINDTODEVICE), до FAILOVER_PROBE_IP:PORT; сертификат не проверяется.
+
+Потокобезопасность: счётчики/флаги защищены RLock, но lock НЕ удерживается во время
+I/O (probe/start/switch/запись state) — иначе UI/GET залипал бы на время проб.
+Параллельные check_once сериализуются отдельным non-blocking lock'ом.
 """
 
 import socket
@@ -72,6 +76,7 @@ class Prober:
 
     mode="bind": SO_BINDTODEVICE на сокете (основной режим).
     mode="route": временный /32-маршрут на probe-IP через интерфейс, затем TCP/TLS.
+                  Существующий маршрут не перетирается: чужой — отказ, свой — без изменений.
     """
 
     def __init__(self, ip=FAILOVER_PROBE_IP, port=FAILOVER_PROBE_PORT,
@@ -90,6 +95,7 @@ class Prober:
     def probe(self, iface: str) -> bool:
         iface = (iface or "").strip()
         if not iface:
+            self.logger.warning("probe: пустое имя интерфейса")
             return False
         if self.mode == "route":
             return self._probe_via_route(iface)
@@ -100,39 +106,80 @@ class Prober:
         try:
             sock = self._open(iface)
         except Exception as e:
-            self.logger.debug("probe %s: %s", iface, e)
+            self.logger.warning("probe %s: connect/bind не удался: %s", iface, e)
             return False
         return self._handshake(sock, iface)
 
     def _probe_via_route(self, iface: str) -> bool:
         target = f"{self.ip}/32"
+        existing = self._existing_route(target, iface)
+        if existing == "self":
+            # маршрут уже на нужном интерфейсе — не трогаем его
+            try:
+                sock = self._open(None)
+            except Exception as e:
+                self.logger.warning("probe route %s: connect не удался: %s", iface, e)
+                return False
+            return self._handshake(sock, iface)
+        if existing is not None:
+            self.logger.warning("probe route %s: маршрут %s уже занят (%s), отказ",
+                                iface, target, existing)
+            return False
+
         added = False
         try:
             r = subprocess.run(["ip", "route", "replace", target, "dev", iface],
                                capture_output=True, text=True, timeout=self.timeout)
             added = r.returncode == 0
             if not added:
+                self.logger.warning("probe route %s: не удалось добавить %s: %s",
+                                    iface, target, (r.stderr or "").strip())
                 return False
             sock = self._open(None)
             return self._handshake(sock, iface)
         except Exception as e:
-            self.logger.debug("probe route %s: %s", iface, e)
+            self.logger.warning("probe route %s: %s", iface, e)
             return False
         finally:
             if added:
                 try:
                     subprocess.run(["ip", "route", "del", target, "dev", iface],
                                    capture_output=True, timeout=self.timeout)
-                except Exception:
-                    pass
+                except Exception as e:
+                    self.logger.warning("probe route %s: не удалось удалить %s: %s",
+                                        iface, target, e)
+
+    def _existing_route(self, target: str, iface: str):
+        """None — маршрута нет, "self" — уже на нашем iface, иначе — имя чужого dev."""
+        try:
+            r = subprocess.run(["ip", "route", "show", target],
+                               capture_output=True, text=True, timeout=self.timeout)
+        except Exception as e:
+            self.logger.warning("probe route: ip route show %s: %s", target, e)
+            return "unknown"
+        if r.returncode != 0 or not (r.stdout or "").strip():
+            return None
+        parts = (r.stdout or "").split()
+        if "dev" in parts:
+            idx = parts.index("dev")
+            if idx + 1 < len(parts):
+                return "self" if parts[idx + 1] == iface else parts[idx + 1]
+        return "unknown"
 
     # ---------- сокет ----------
     def _open(self, iface):
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.settimeout(self.timeout)
-        if iface:
-            sock.setsockopt(socket.SOL_SOCKET, SO_BINDTODEVICE, iface.encode())
-        sock.connect((self.ip, self.port))
+        try:
+            sock.settimeout(self.timeout)
+            if iface:
+                sock.setsockopt(socket.SOL_SOCKET, SO_BINDTODEVICE, iface.encode())
+            sock.connect((self.ip, self.port))
+        except Exception:
+            try:
+                sock.close()
+            except Exception:
+                pass
+            raise
         return sock
 
     def _handshake(self, sock, iface: str) -> bool:
@@ -150,7 +197,7 @@ class Prober:
             sock.close()
             return True
         except Exception as e:
-            self.logger.debug("probe handshake %s: %s", iface, e)
+            self.logger.warning("probe %s: TLS/данные не прошли: %s", iface, e)
             try:
                 sock.close()
             except Exception:
@@ -197,9 +244,11 @@ class FailoverController:
         self.state_set = state_set or self._local_set
 
         self._lock = threading.RLock()
+        self._check_lock = threading.Lock()
         self._switching = False
         self._fail_count = 0
         self._ok_count = 0
+        self._primary_ok_count = 0
         self._grace_until = self.mono() + self.startup_grace
         self._last_action = "none"
         self._last_error = ""
@@ -222,12 +271,15 @@ class FailoverController:
         except (TypeError, ValueError):
             return 0.0
 
-    def _set_cooldown(self):
-        until = self.clock() + self.cooldown
+    def _persist_cooldown(self, until: float):
         try:
             self.state_set(**{COOLDOWN_KEY: until})
         except Exception as e:
             self.logger.warning("не смог сохранить cooldown: %s", e)
+
+    def _set_cooldown(self) -> float:
+        until = self.clock() + self.cooldown
+        self._persist_cooldown(until)
         return until
 
     def _in_cooldown(self) -> bool:
@@ -255,13 +307,15 @@ class FailoverController:
             if self._switching:
                 return
             self._reset_counters()
-            until = self._set_cooldown()
+            until = self.clock() + self.cooldown
             self._last_switch = {"to": iface, "at": self.clock(), "manual": True}
-            self.logger.info("ручной switch на %s: cooldown до %.0f", iface, until)
+        self._persist_cooldown(until)
+        self.logger.info("ручной switch на %s: cooldown до %.0f", iface, until)
 
     def _reset_counters(self):
         self._fail_count = 0
         self._ok_count = 0
+        self._primary_ok_count = 0
 
     def start(self):
         with self._lock:
@@ -295,7 +349,8 @@ class FailoverController:
         except Exception as e:
             self.logger.warning("probe %s: исключение (%s) — считаю неудачей", iface, e)
             ok = False
-        self._last_probe = {"interface": iface, "ok": ok, "at": self.clock()}
+        with self._lock:
+            self._last_probe = {"interface": iface, "ok": ok, "at": self.clock()}
         return ok
 
     def _start_secondary(self):
@@ -320,113 +375,189 @@ class FailoverController:
                 self.logger.warning("prepare %s: %s", self.secondary, e)
 
     def _do_switch(self, target: str) -> dict:
-        if self.dry_run:
-            self.logger.info("dry-run: переключение %s -> %s пропущено",
-                             self.get_current(), target)
-            self._last_action = "dry_run"
-            self._reset_counters()
-            return {"action": "dry_run", "target": target, "switched": False}
+        with self._lock:
+            dry_run = self.dry_run
+            if not dry_run:
+                self._switching = True
 
-        self._switching = True
+        if dry_run:
+            try:
+                current = self.get_current()
+            except Exception:
+                current = None
+            with self._lock:
+                self._last_action = "dry_run"
+                self._reset_counters()
+            self.logger.info("dry-run: переключение %s -> %s пропущено (would_switch)",
+                             current, target)
+            return {"action": "dry_run", "target": target, "switched": False,
+                    "would_switch": True}
+
         try:
-            result = self.switch_fn(target) if self.switch_fn else {"error": "switch_fn не задан"}
+            if self.switch_fn is None:
+                result = {"error": "switch_fn не задан"}
+            else:
+                try:
+                    result = self.switch_fn(target)
+                except Exception as e:
+                    result = {"error": f"switch исключение: {e}"}
             result = result if isinstance(result, dict) else {}
             error = result.get("error")
             if error:
-                self._last_error = str(error)
-                self._last_action = "switch_error"
+                with self._lock:
+                    self._last_error = str(error)
+                    self._last_action = "switch_error"
                 self.logger.warning("switch на %s не удался: %s (cooldown не ставим)", target, error)
                 return {"action": "switch_error", "target": target, "error": error,
                         "switched": False}
             until = self._set_cooldown()
-            self._last_switch = {"to": target, "at": self.clock(), "manual": False}
-            self._last_error = ""
-            self._last_action = f"switch:{target}"
-            self._reset_counters()
+            with self._lock:
+                self._last_switch = {"to": target, "at": self.clock(), "manual": False}
+                self._last_error = ""
+                self._last_action = f"switch:{target}"
+                self._reset_counters()
             self.logger.info("переключено на %s, cooldown до %.0f", target, until)
             return {"action": f"switch:{target}", "target": target,
                     "switched": True, "cooldown_until": until}
         finally:
-            self._switching = False
+            with self._lock:
+                self._switching = False
 
     def check_once(self) -> dict:
-        with self._lock:
-            if not self.enabled:
-                self._last_action = "disabled"
+        if not self._check_lock.acquire(blocking=False):
+            return {"action": "busy", "switched": False}
+        try:
+            with self._lock:
+                enabled = self.enabled
+                in_grace = self.mono() < self._grace_until
+            if not enabled:
+                with self._lock:
+                    self._last_action = "disabled"
                 return {"action": "disabled", "switched": False}
-            if self.mono() < self._grace_until:
-                self._last_action = "grace"
+            if in_grace:
+                with self._lock:
+                    self._last_action = "grace"
                 return {"action": "grace", "switched": False}
 
-            current = self.get_current()
+            try:
+                current = self.get_current()
+            except Exception as e:
+                self.logger.warning("get_current: %s", e)
+                current = None
+
             if current == self.primary:
                 return self._check_primary()
             if current == self.secondary:
                 return self._check_secondary()
-            # интерфейс не из пары (ручной выбор третьего upstream) — ничего не делаем
-            self._reset_counters()
-            self._last_action = "other"
+            # интерфейс не из пары (ручной выбор третьего upstream / None) — ничего не делаем
+            with self._lock:
+                self._reset_counters()
+                self._last_action = "other"
             return {"action": "other", "current": current, "switched": False}
+        finally:
+            self._check_lock.release()
 
     def _check_primary(self) -> dict:
-        self._ok_count = 0
+        with self._lock:
+            self._ok_count = 0
+            self._primary_ok_count = 0
         if self._probe(self.primary):
-            self._fail_count = 0
-            self._last_action = "primary_ok"
+            with self._lock:
+                self._fail_count = 0
+                self._last_error = ""
+                self._last_action = "primary_ok"
             return {"action": "primary_ok", "switched": False}
 
-        self._fail_count += 1
+        with self._lock:
+            self._fail_count += 1
+            fail_count = self._fail_count
         self.logger.warning("primary %s недоступен: %s/%s",
-                            self.primary, self._fail_count, self.fail_threshold)
-        if self._fail_count < self.fail_threshold:
-            self._last_action = "primary_fail"
-            return {"action": "primary_fail", "fail_count": self._fail_count, "switched": False}
+                            self.primary, fail_count, self.fail_threshold)
+        if fail_count < self.fail_threshold:
+            with self._lock:
+                self._last_action = "primary_fail"
+            return {"action": "primary_fail", "fail_count": fail_count, "switched": False}
+
+        # cooldown и dry-run проверяем ДО подъёма резерва (никаких side effects в dry-run)
+        if self._in_cooldown():
+            with self._lock:
+                self._last_action = "cooldown"
+            return {"action": "cooldown", "switched": False}
+        with self._lock:
+            dry_run = self.dry_run
+        if dry_run:
+            return self._do_switch(self.secondary)
 
         self._start_secondary()
         if not self._probe(self.secondary):
             self.logger.warning("secondary %s тоже недоступен — остаёмся на %s",
                                 self.secondary, self.primary)
-            self._last_action = "both_down"
+            with self._lock:
+                self._last_action = "both_down"
             return {"action": "both_down", "switched": False}
-
-        if self._in_cooldown():
-            self._last_action = "cooldown"
-            return {"action": "cooldown", "switched": False}
 
         return self._do_switch(self.secondary)
 
     def _check_secondary(self) -> dict:
-        self._fail_count = 0
-        if not self._probe(self.secondary):
+        with self._lock:
+            self._fail_count = 0
+
+        if self._probe(self.secondary):
+            with self._lock:
+                self._primary_ok_count = 0
+                self._ok_count += 1
+                ok_count = self._ok_count
+            if ok_count < self.ok_threshold:
+                with self._lock:
+                    self._last_error = ""
+                    self._last_action = "secondary_ok"
+                return {"action": "secondary_ok", "ok_count": ok_count, "switched": False}
+
+            if not self._probe(self.primary):
+                with self._lock:
+                    self._ok_count = 0
+                    self._last_action = "primary_still_down"
+                return {"action": "primary_still_down", "switched": False}
+            if self._in_cooldown():
+                with self._lock:
+                    self._last_action = "cooldown"
+                return {"action": "cooldown", "switched": False}
+            return self._do_switch(self.primary)
+
+        # secondary мёртв: не залипаем на нём — проверяем primary и возвращаемся,
+        # если он здоров ok_threshold проверок подряд
+        with self._lock:
             self._ok_count = 0
-            self._last_action = "secondary_down"
+        if not self._probe(self.primary):
+            with self._lock:
+                self._primary_ok_count = 0
+                self._last_action = "secondary_down"
             return {"action": "secondary_down", "switched": False}
 
-        self._ok_count += 1
-        if self._ok_count < self.ok_threshold:
-            self._last_action = "secondary_ok"
-            return {"action": "secondary_ok", "ok_count": self._ok_count, "switched": False}
-
-        if not self._probe(self.primary):
-            self._ok_count = 0
-            self._last_action = "primary_still_down"
-            return {"action": "primary_still_down", "switched": False}
-
+        with self._lock:
+            self._primary_ok_count += 1
+            primary_ok_count = self._primary_ok_count
+        if primary_ok_count < self.ok_threshold:
+            with self._lock:
+                self._last_error = ""
+                self._last_action = "secondary_down"
+            return {"action": "secondary_down", "primary_ok_count": primary_ok_count,
+                    "switched": False}
         if self._in_cooldown():
-            self._last_action = "cooldown"
+            with self._lock:
+                self._last_action = "cooldown"
             return {"action": "cooldown", "switched": False}
-
         return self._do_switch(self.primary)
 
     # ---------- статус ----------
     def status(self) -> dict:
+        try:
+            current = self.get_current()
+        except Exception:
+            current = None
+        # state_get может читать upstream.json — не держим lock на этом I/O
+        cooldown_until = self._cooldown_until()
         with self._lock:
-            try:
-                current = self.get_current()
-            except Exception:
-                current = None
-            cooldown_until = self._cooldown_until()
-            remaining = max(0, int(round(cooldown_until - self.clock())))
             return {
                 "enabled": self.enabled,
                 "dry_run": self.dry_run,
@@ -437,12 +568,13 @@ class FailoverController:
                           else "secondary" if current == self.secondary else "other"),
                 "fail_count": self._fail_count,
                 "ok_count": self._ok_count,
+                "primary_ok_count": self._primary_ok_count,
                 "fail_threshold": self.fail_threshold,
                 "ok_threshold": self.ok_threshold,
                 "cooldown": self.cooldown,
                 "cooldown_until": cooldown_until,
-                "cooldown_remaining": remaining,
-                "in_cooldown": remaining > 0,
+                "cooldown_remaining": max(0, int(round(cooldown_until - self.clock()))),
+                "in_cooldown": self.clock() < cooldown_until,
                 "interval": self.interval,
                 "probe": {"ip": getattr(self.prober, "ip", None),
                           "port": getattr(self.prober, "port", None),

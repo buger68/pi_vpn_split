@@ -1,5 +1,26 @@
 # PLAN — pi_vpn_split: upstream WireGuard ↔ AmneziaWG + сокращение маршрутов
 
+## Задача 8 (01.12.2026): 🔄 AmneziaWG как резерв + auto-failover + привести репо в порядок
+
+**Цель:** VLESS (`vpn0`) остаётся основным, AmneziaWG (`awg1`) — рабочий резерв с авто-переключением
+при DPI-окнах; выданные VLESS-конфиги и inbound 1 не меняются.
+Дизайн: `docs/superpowers/specs/2026-12-01-amneziawg-failover-design.md`.
+
+- [x] Ф1. Репо-гигиена: реконсиляция prod→repo (static/LAN/MSS, `vpn_manager`), `resync`+`/api/vpn/resync`,
+      добавлены `vpn0/`, `tools/`, `static-routes.json`, `upstream.json`; дубль `adguard-home` устранён; игнор `*.bak-*`.
+- [x] Ф2. AWG runtime: собраны aarch64 `amneziawg-go v3.1` / `awg` / `awg-quick` → `/opt/amneziawg`;
+      клиент `pi-awg` (`10.8.1.7/32`) добавлен в VPS `awg-46915`; `awg1.conf` (`Table = off`,
+      Endpoint `177.3.221.161:46915`) на Pi (старый в `.bak`). Проверено: switch `vpn0→awg1` → handshake,
+      YouTube `204×3`, full-tunnel нет; возврат на `vpn0` → `204×3`. (Персистентность в контейнере —
+      volume `/opt/amneziawg` — вносится в compose в рамках Ф3/деплоя.)
+- [~] Ф3. Auto-failover: `failover.py` + `/api/vpn/failover` + UI + тесты; probe = TLS через
+      `SO_BINDTODEVICE` (TCP-connect через tun локальный, не годится). Реализуется `implementer`.
+- [ ] Ф4. Проверка: dry-run, затем реальное `vpn0→awg1→vpn0`, YouTube/egress, нет full-tunnel.
+- [ ] Ф5. Коммит + push `origin main`.
+- [x] Ф6 (design-only). Заметка HydraRoute как источник маршрутов — `docs/superpowers/specs/2026-12-01-hydraroute-route-source-design.md`.
+
+**Гарантии:** VLESS inbound 1 и конфиги не трогаем; всё аддитивно; при деплое сначала dry-run.
+
 ## Задача 7 (25.11.2026): ✅ ВЫПОЛНЕНО — «VPN на малинке не работает» = сломанный DoH (dnspython 2.9 без `[doh]`)
 
 **Симптом (со слов):** «что-то VPN на малинке не работает».

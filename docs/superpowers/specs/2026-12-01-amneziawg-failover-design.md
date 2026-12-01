@@ -66,13 +66,22 @@ Pi VPN (VLESS/REALITY через `vpn0`) периодически попадае
 | `FAILOVER_COOLDOWN` | `300` | пауза после переключения, с |
 | `FAILOVER_PROBE_IP` / `_PORT` | `1.1.1.1` / `443` | цель проверки |
 | `FAILOVER_PROBE_TIMEOUT` | `5` | таймаут, с |
+| `FAILOVER_PROBE_TLS` | `1` | TLS-handshake (0 — только TCP-connect) |
+| `FAILOVER_PROBE_MODE` | `bind` | `bind` (SO_BINDTODEVICE) или `route` (временный /32) |
+| `FAILOVER_STARTUP_GRACE` | `60` | не проверять первые N секунд после старта |
 | `FAILOVER_DRY_RUN` | `0` | только логировать, не переключать |
 
-- **Probe:** временный `/32 dev <iface>` на `FAILOVER_PROBE_IP` + TCP-connect (`socket`) с таймаутом,
-  затем удалить маршрут. Проверяется реальный egress через туннель, а не «интерфейс up».
+- **Probe:** TLS-handshake внутри сокета, привязанного к интерфейсу (`SO_BINDTODEVICE=<iface>`),
+  до `FAILOVER_PROBE_IP:PORT` (SNI = IP, сертификат не проверяется), таймаут `FAILOVER_PROBE_TIMEOUT`.
+  Проверяются реальные данные через туннель, а не «интерфейс up»: TCP-connect через tun `vpn0`
+  локально терминируется Xray (~0.1 мс). `FAILOVER_PROBE_TLS=0` — только TCP-connect (fallback).
+  Режим `FAILOVER_PROBE_MODE=route` (существующий /32-маршрут к probe-IP сохраняется) — опционален.
+  Требуется `CAP_NET_RAW` (SO_BINDTODEVICE), а не `CAP_NET_ADMIN`.
 - **Логика:** на primary считать неудачи; `≥FAIL` → проверить secondary (поднять/`start` + probe);
-  healthy и cooldown прошёл → switch. На secondary считать успехи; `≥OK` → switch назад.
-  Оба unhealthy — ничего не делать, логировать. Cooldown после каждого переключения.
+  healthy и cooldown прошёл → switch. На secondary считать успехи; `≥OK` → switch назад при
+  здоровом primary. Если secondary мёртв — проверять primary и вернуться после `≥OK` подряд
+  успешных проб (с учётом cooldown). Оба unhealthy — ничего не делать, логировать.
+  Cooldown после каждого переключения.
 - Использовать существующий `switch_upstream` (перенос маршрутов/таблицы 100/nft, persist `upstream.json`).
 - **API/UI:** `GET/POST /api/vpn/failover` (state/enabled/dry_run), индикатор + toggle во вкладке WireGuard.
 - Kill-switch: `FAILOVER_ENABLED=0`.

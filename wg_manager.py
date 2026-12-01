@@ -165,24 +165,42 @@ class WireGuardManager:
             return False, f"Нет конфигурации ({self.config_path})"
         status = self.get_status()
         if status["up"]:
-            return True, f"{self.interface} уже запущен"
+            if not self.has_config() or self.config_applied():
+                return True, f"{self.interface} уже запущен"
+            # link поднят, но peer'ы не сконфигурированы — идём настраивать заново
         # 1) штатный quick (для awg — awg-quick с userspace amneziawg-go)
         stdout, stderr, rc = self._run([self.quick_bin, "up", self.config_path], timeout=30)
         if rc == 0:
             return True, f"{self.interface} запущен ({self.tool_label} quick)"
-        # quick мог вернуть ошибку уже после частичного подъёма (ip link up, адрес добавлен),
-        # а падение было на маршрутах/NAT: перепроверяем интерфейс, прежде чем идти в фоллбэк
-        if self.get_status()["up"]:
-            return True, f"{self.interface} поднят ({self.tool_label} quick вернул ошибку, но интерфейс активен)"
-        # 2) фоллбэк: userspace-реализация + setconf
+        # quick мог упасть на маршрутах/NAT уже после применения конфига: проверяем,
+        # что peer'ы реально сконфигурированы (`awg/wg show` rc==0), а не только link up
+        if self.config_applied():
+            return True, (f"{self.interface} поднят ({self.tool_label} quick вернул ошибку, "
+                          f"но конфиг применён)")
+        # 2) фоллбэк: userspace-реализация + setconf (частичный подъём после quick)
+        ok, msg = self._start_userspace()
+        if ok:
+            return True, msg
+        return False, f"Ошибка запуска: {msg or stderr}"
+
+    def config_applied(self) -> bool:
+        """Конфиг реально применён: show-инструмент видит интерфейс (rc==0)."""
+        _, _, rc = self._run([self.show_bin, "show", self.interface])
+        return rc == 0
+
+    def _start_userspace(self) -> tuple:
         ustdout, ustderr, urc = self._run([self.userspace_bin, self.interface])
-        if urc == 0:
-            self._run([self.show_bin, "setconf", self.interface, self.config_path])
-            self._run(["ip", "link", "set", self.interface, "up"])
-            self._run(["ip", "address", "add",
-                       self._addr_from_config(), "dev", self.interface], timeout=10)
-            return True, f"{self.interface} запущен (userspace: {os.path.basename(self.userspace_bin)})"
-        return False, f"Ошибка запуска: {stderr or ustderr}"
+        if urc != 0:
+            return False, f"userspace: {ustderr}"
+        self._run([self.show_bin, "setconf", self.interface, self.config_path])
+        self._run(["ip", "link", "set", self.interface, "up"])
+        addr = self._addr_from_config()
+        if addr:
+            # адрес мог остаться от частичного подъёма quick — «File exists» не ошибка
+            self._run(["ip", "address", "add", addr, "dev", self.interface], timeout=10)
+        if not self.config_applied():
+            return False, f"userspace: конфиг не применился ({os.path.basename(self.userspace_bin)})"
+        return True, f"{self.interface} запущен (userspace: {os.path.basename(self.userspace_bin)})"
 
     def _addr_from_config(self) -> str:
         try:

@@ -1,5 +1,30 @@
 import os
 
+
+def _env_bool(name, default):
+    """Bool из env; при непонятном значении — default (не падаем на старте)."""
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    value = raw.strip().lower()
+    if value in ("1", "true", "yes", "on"):
+        return True
+    if value in ("0", "false", "no", "off"):
+        return False
+    return default
+
+
+def _env_int(name, default):
+    """Int из env; при ошибке парсинга — default."""
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return default
+
+
 # Порт для веб-интерфейса
 WEB_PORT = int(os.getenv("WEB_PORT", "5000"))
 WEB_HOST = os.getenv("WEB_HOST", "0.0.0.0")
@@ -27,27 +52,27 @@ VPN_TYPE = os.getenv("VPN_TYPE", "auto").lower()
 
 # ------------------------- auto-failover (VLESS vpn0 -> AmneziaWG awg1 -> назад) -------------------------
 # FAILOVER_ENABLED=0 — kill-switch: контроллер не запускается, POST /api/vpn/failover → 409.
-FAILOVER_ENABLED = os.getenv("FAILOVER_ENABLED", "1").lower() not in ("0", "false", "no")
+FAILOVER_ENABLED = _env_bool("FAILOVER_ENABLED", True)
 FAILOVER_PRIMARY = os.getenv("FAILOVER_PRIMARY", "vpn0")
 FAILOVER_SECONDARY = os.getenv("FAILOVER_SECONDARY", "awg1")
 # Период проверки и пороги анти-флаппинга
-FAILOVER_INTERVAL = int(os.getenv("FAILOVER_INTERVAL", "30"))
-FAILOVER_FAIL_THRESHOLD = int(os.getenv("FAILOVER_FAIL_THRESHOLD", "3"))
-FAILOVER_OK_THRESHOLD = int(os.getenv("FAILOVER_OK_THRESHOLD", "3"))
-FAILOVER_COOLDOWN = int(os.getenv("FAILOVER_COOLDOWN", "300"))
+FAILOVER_INTERVAL = _env_int("FAILOVER_INTERVAL", 30)
+FAILOVER_FAIL_THRESHOLD = _env_int("FAILOVER_FAIL_THRESHOLD", 3)
+FAILOVER_OK_THRESHOLD = _env_int("FAILOVER_OK_THRESHOLD", 3)
+FAILOVER_COOLDOWN = _env_int("FAILOVER_COOLDOWN", 300)
 # Проба данных (не «интерфейс up»): TLS-handshake к IP:порт через SO_BINDTODEVICE.
 # TCP-connect через tun vpn0 терминируется локально Xray и не отражает здоровье туннеля.
 FAILOVER_PROBE_IP = os.getenv("FAILOVER_PROBE_IP", "1.1.1.1")
-FAILOVER_PROBE_PORT = int(os.getenv("FAILOVER_PROBE_PORT", "443"))
-FAILOVER_PROBE_TIMEOUT = int(os.getenv("FAILOVER_PROBE_TIMEOUT", "5"))
+FAILOVER_PROBE_PORT = _env_int("FAILOVER_PROBE_PORT", 443)
+FAILOVER_PROBE_TIMEOUT = _env_int("FAILOVER_PROBE_TIMEOUT", 5)
 # 1 — TLS-handshake после connect, 0 — только TCP-connect (fallback)
-FAILOVER_PROBE_TLS = os.getenv("FAILOVER_PROBE_TLS", "1").lower() not in ("0", "false", "no")
+FAILOVER_PROBE_TLS = _env_bool("FAILOVER_PROBE_TLS", True)
 # bind — SO_BINDTODEVICE, route — временный /32 маршрут (опционально)
 FAILOVER_PROBE_MODE = os.getenv("FAILOVER_PROBE_MODE", "bind").lower()
 # Не проверять первые N секунд после старта (туннель/маршруты ещё поднимаются)
-FAILOVER_STARTUP_GRACE = int(os.getenv("FAILOVER_STARTUP_GRACE", "60"))
+FAILOVER_STARTUP_GRACE = _env_int("FAILOVER_STARTUP_GRACE", 60)
 # 1 — только логировать решения, не переключать
-FAILOVER_DRY_RUN = os.getenv("FAILOVER_DRY_RUN", "0").lower() not in ("0", "false", "no")
+FAILOVER_DRY_RUN = _env_bool("FAILOVER_DRY_RUN", False)
 
 # Необязательный файл с подписями для upstream'ов, которыми шлюз НЕ управляет сам.
 # Такие интерфейсы (например tun `vpn0` от Xray/VLESS) поднимает внешний сервис,

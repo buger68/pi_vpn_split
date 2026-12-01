@@ -1,5 +1,70 @@
 # CONTINUE_PROMPT — pi_vpn_split (DNS-based VPN split tunnelling)
 
+## Задача 8 (01.12.2026): 🔄 AmneziaWG-резерв + auto-failover + реконсиляция репо (в работе)
+
+**Состояние:**
+- Репо реконсилирован с боевым prod (`/home/buger68/dns_vpn_gateway`): база = prod
+  (static-routes/LAN/MSS/vpn_manager), портирован `resync_routes` + `/api/vpn/resync`.
+  Коммиты на `main` (ahead, **без push**): `5a30885` (prod baseline), `830e4a8` (resync),
+  `0f902d7` (failover), `60252d9` (awg mount), `3adb314` (docs).
+- AWG-резерв работает: на Pi собраны aarch64 `amneziawg-go/awg/awg-quick` → `/opt/amneziawg`;
+  клиент `pi-awg` (`10.8.1.7/32`) добавлен в VPS `awg-46915`; `awg1.conf` (`Table = off`,
+  Endpoint `177.3.221.161:46915`). Проверено: `vpn0→awg1` → handshake/YouTube 204, назад `vpn0` → 204.
+- Auto-failover: `failover.py` (probe = TLS через `SO_BINDTODEVICE`), API `/api/vpn/failover`,
+  UI-карточка, `tests/test_failover.py` (16 OK). HydraRoute — design-only заметка.
+- `CONTINUE_PROMPT`/`PLAN` в репо обновлены; `PLAN.md` ведёт задачу 8.
+
+**Осталось:** tester/reviewer → деплой на Pi (`bash /tmp/opencode/deploy_pi.sh --apply`:
+backup → copy → `docker compose build` → `up -d --no-deps dns-vpn-gateway`, короткий рестарт шлюза)
+→ dry-run → боевой `vpn0→awg1→vpn0` → `git push origin main`.
+⚠️ `/home/buger68/dns_vpn_gateway` — **не git**; правки репо ≠ деплой. Перед деплоем — backup.
+⚠️ AWG-бинарники сейчас в контейнере через `docker cp`; после recreate их даст volume `/opt/amneziawg`.
+
+## Обновление 01.12.2026: ⚠️ «Ютуб не грузит» = временное DPI-окно на :443 (сейчас работает; применён fast-fail `tcp_retries2=6`)
+
+**Симптом:** «пай впн барахлит, ютуб не грузит» с ПК. ПК и вся сеть ходят через малинку
+(default gw и DNS = `192.168.0.99`), канал — Ростелеком, Мурманск.
+
+**Не проблема (проверено):** `xray-vless-tun` active (uptime 29 дн), `vpn0` up `10.99.0.1/30`,
+конфиг `fp=firefox` / SNI `cdn.jsdelivr.net` / Vision корректен; шлюз `dns-vpn-gateway` up,
+74 домена, 897 маршрутов + 9 статических, DoH-ошибок в логах 0 (фикс 25.11 держится).
+YouTube-IP маршрутизируются правильно: `ip route get 142.251.155.4` → `dev vpn0`.
+
+**Что сломано:** egress через `vpn0` не проходит (`1.1.1.1` через vpn0 — нет ответа). На малинке
+**1179 зависших ESTABLISHED-соединений** к `177.3.221.161:443`, у всех ClientHello ~1891 б висит
+в Send-Q неподтверждённым, retrans 11–12×, RTO 120 с (`ss -tni`). Сервер жив: ping 44 мс,
+TCP `:443`/`:22` открыты, на «чужой» SNI отвечает `alert 40`; но браузерный (крупный,
+многосегментный) ClientHello с SNI `cdn.jsdelivr.net` до сервера не доходит — маленький openssl
+иногда проходит. Прямой YouTube с малинки — `000` (блок провайдера), google — `200`.
+
+**Вывод:** аплинк Pi VPN мёртв → всё, что идёт в `vpn0` (YouTube/Telegram/TikTok/ChatGPT),
+висело; Google и остальное напрямую — работало. Похоже на возобновление DPI-блока REALITY
+(ср. 23.10 — `fp=chrome`, 24.10 — `ru-guard`); текущий `fp=firefox` больше не спасает.
+DPI провайдера vs серверный `ru-guard` не различали — для этого нужен вход `root@VPS`.
+
+**Решение:** по просьбе пользователя — **только диагностика, ничего не меняли**. Варианты фикса
+при следующем заходе:
+1. `ssh root@177.3.221.161` → `journalctl -k --since '-30 min' | grep ru-guard | grep -c 'SPT=443'`
+   (если > 0 — снова гард рубит ответы сервера клиентам);
+2. перевесить inbound на другой порт (например `8443`, сейчас закрыт) либо сменить SNI/transport;
+3. увести upstream на AmneziaWG UDP:46915 (в панели x-ui уже есть inbound `awg-46915`).
+
+**Дополнение (после входа root@VPS, 01.12 ~12:00 MSK):** зашли на VPS, проверили — **сервер здоров**:
+`x-ui` active, `xray` на `177.3.221.161:443` (inbound 1, vless/reality, 7 клиентов), server-side
+google/youtube — `200`; `ru-guard` входящие НЕ режет (forward-счётчики 0), conntrack 1009/65536,
+load ~0. Inbound 1 не трогали: serverNames `cdn.jsdelivr.net`, fp `firefox`, `config.json` mtime 02.11.
+Малинка тоже здорова: RAM 5.4Gi free, load 0.18, OOM нет, `xray-vless-tun` NRestarts=0.
+**Итог:** провал был **временным DPI-окном** (~11:27–11:55 MSK: ClientHello до VPS не доходил,
+1179 stuck-сокетов), затем туннель сам восстановился: `youtube` = 204 (Pi), 200 (WSL/Windows ПК).
+Проверяли альтернативу `:8443` (temp-клон REALITY, потом удалён): то 204, то 000 — **не стабильнее**,
+порт менять смысла нет. Решено оставить production как есть и добавить **fast-fail**, чтобы DPI-окна
+не вешали соединения на 15+ минут: `net.ipv4.tcp_retries2=6` (+ `/etc/sysctl.d/99-vpn-fastfail.conf`).
+Эффект: stuck-сокеты 1179→603→…, браузер быстро ретраит и ловит рабочее окно.
+**Выданные конфиги не сломаны** (inbound 1 и `config.json` не менялись). Креды root@VPS —
+в `~/.config/opencode/secrets/vps-177.3.221.161.{pass,txt}` (chmod 600).
+Если DPI-окна станут частыми/долгими: fallback на AmneziaWG (новый конфиг из x-ui `awg-46915`)
+или второй endpoint/порт + xray balancer/observatory.
+
 ## Обновление 25.11.2026: ✅ «VPN не работает» = DoH молча падал в UDP (dnspython 2.9 без extra `[doh]`)
 
 **Симптом:** «что-то VPN на малинке не работает».
