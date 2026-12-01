@@ -181,7 +181,7 @@ ghcr.io/buger68/pi_vpn_split:latest
 
 Конфиги туннелей лежат в `/etc/wireguard`: `wg0.conf` (WireGuard) и `awg1.conf` (AmneziaWG).
 У AWG-конфига для шлюза обязателен `Table = off` — маршрутизацией управляет сам шлюз.
-Для AmneziaWG в контейнер монтируются бинарники с хоста: `/usr/local/bin/{awg,awg-quick,amneziawg-go}`
+Для AmneziaWG в контейнер монтируются бинарники с хоста: `/opt/amneziawg/{awg,awg-quick,amneziawg-go}`
 (на Pi ядро без модуля → используется userspace `amneziawg-go`).
 
 ```bash
@@ -226,6 +226,67 @@ curl -X POST -H 'Content-Type: application/json' -d '{"interface":"vpn0"}' http:
 # пере-применить точечные маршруты после пересоздания vpn0
 curl -X POST http://192.168.0.99:3001/api/vpn/resync
 ```
+
+## Auto-failover: VLESS `vpn0` → AmneziaWG `awg1` (и назад)
+
+Шлюз сам проверяет текущий upstream и при деградации переключается на резерв,
+а после восстановления возвращается. Ручной switch в UI/API продолжает работать.
+
+| Переменная env | По умолчанию | Смысл |
+|---|---|---|
+| `FAILOVER_ENABLED` | `1` | kill-switch: `0` — контроллер не запускается, POST `/api/vpn/failover` → 409 |
+| `FAILOVER_PRIMARY` | `vpn0` | основной upstream |
+| `FAILOVER_SECONDARY` | `awg1` | резерв |
+| `FAILOVER_INTERVAL` | `30` | период проверки, с |
+| `FAILOVER_FAIL_THRESHOLD` | `3` | подряд неудач primary для переключения |
+| `FAILOVER_OK_THRESHOLD` | `3` | подряд успехов secondary для возврата |
+| `FAILOVER_COOLDOWN` | `300` | пауза после переключения (анти-флаппинг), с |
+| `FAILOVER_PROBE_IP` / `_PORT` | `1.1.1.1` / `443` | цель проверки данных |
+| `FAILOVER_PROBE_TIMEOUT` | `5` | таймаут пробы, с |
+| `FAILOVER_PROBE_TLS` | `1` | `1` — TLS-handshake, `0` — только TCP-connect |
+| `FAILOVER_PROBE_MODE` | `bind` | `bind` (SO_BINDTODEVICE) или `route` (временный `/32`) |
+| `FAILOVER_STARTUP_GRACE` | `60` | не проверять первые N секунд после старта |
+| `FAILOVER_DRY_RUN` | `0` | только логировать решения, не переключать |
+
+**Почему TLS, а не TCP:** TCP-connect через tun `vpn0` локально терминируется Xray
+(~0.1 мс) и ничего не говорит о здоровье туннеля. Поэтому проба делает TLS-handshake
+внутри сокета, привязанного к интерфейсу (`SO_BINDTODEVICE=<iface>`), до
+`FAILOVER_PROBE_IP:PORT`; SNI = IP, сертификат не проверяется. Это проверяет реальный egress.
+
+**Поведение:**
+
+1. `N` подряд провалов primary → резерв поднимается (`awg-quick`/userspace) и проверяется пробой.
+2. Переключение — только если резерв здоров, и не раньше, чем истёк cooldown.
+3. На резерве: `M` успехов secondary **и** здоровая проба primary → возврат на primary.
+4. Оба недоступны — ничего не переключаем, пишем в лог.
+5. Ошибка switch — cooldown не ставится (попытка повторится на следующем интервале).
+6. Ручной switch сбрасывает счётчики и ставит cooldown (в `upstream.json`, переживает рестарт).
+
+Проба из контейнера требует прав `NET_ADMIN` (SO_BINDTODEVICE) — контейнер запускается
+`privileged`.
+
+**API:**
+
+```bash
+# состояние: enabled/dry_run/current/счётчики/cooldown/probe
+curl http://192.168.0.99:3001/api/vpn/failover
+
+# включить/выключить и dry-run в рантайме
+curl -X POST -H 'Content-Type: application/json' -d '{"enabled":true,"dry_run":true}' \
+     http://192.168.0.99:3001/api/vpn/failover
+
+# одна проверка прямо сейчас
+curl -X POST http://192.168.0.99:3001/api/vpn/failover/check
+```
+
+В UI: вкладка 🔐 WireGuard → карточка «Auto-failover» (состояние, счётчики, cooldown,
+проба, toggle, dry-run, «Проверить сейчас»).
+
+**AmneziaWG runtime.** Бинарники aarch64 (`amneziawg-go`, `awg`, `awg-quick`) лежат на
+хосте в `/opt/amneziawg` и монтируются в контейнер read-only:
+`/opt/amneziawg:/opt/amneziawg:ro`. Конфиг резерва — `/etc/wireguard/awg1.conf`
+(шаблон без секретов: `awg1.conf.example`), обязателен `Table = off` — маршрутами
+управляет шлюз.
 
 ## Статические маршруты (без DNS)
 
