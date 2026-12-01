@@ -19,6 +19,8 @@ switch_upstream = None      # функция из main: переключить u
 resync_routes = None        # функция из main: пере-применить точечные маршруты
 get_upstreams = None        # функция из main: список доступных интерфейсов
 current_upstream = None     # текущий выбранный интерфейс
+failover = None             # FailoverController из main (auto-failover)
+failover_hard_disabled = False  # FAILOVER_ENABLED=0 → POST переключения запрещён (409)
 
 
 @app.route("/")
@@ -423,6 +425,39 @@ def api_vpn_resync():
         return jsonify({"error": "Ре-синхронизация недоступна"}), 500
     result = resync_routes()
     return jsonify({"status": "ok", **(result or {})})
+
+
+# ===== API: Auto-failover =====
+
+@app.route("/api/vpn/failover", methods=["GET"])
+def api_failover_status():
+    if failover is None:
+        return jsonify({"error": "Failover недоступен (проверьте FAILOVER_* и VPN_UPSTREAMS)"}), 500
+    return jsonify(failover.status())
+
+
+@app.route("/api/vpn/failover", methods=["POST"])
+def api_failover_config():
+    """Включить/выключить failover и dry-run. Тело: {"enabled": bool, "dry_run": bool}."""
+    if failover is None:
+        return jsonify({"error": "Failover недоступен (проверьте FAILOVER_* и VPN_UPSTREAMS)"}), 500
+    if failover_hard_disabled:
+        return jsonify({"error": "Failover отключён настройкой FAILOVER_ENABLED=0"}), 409
+    data = request.get_json(silent=True) or {}
+    if "enabled" in data:
+        failover.set_enabled(bool(data["enabled"]))
+    if "dry_run" in data:
+        failover.set_dry_run(bool(data["dry_run"]))
+    return jsonify({"status": "ok", **failover.status()})
+
+
+@app.route("/api/vpn/failover/check", methods=["POST"])
+def api_failover_check():
+    """Одна проверка прямо сейчас (не дожидаясь интервала)."""
+    if failover is None:
+        return jsonify({"error": "Failover недоступен (проверьте FAILOVER_* и VPN_UPSTREAMS)"}), 500
+    result = failover.check_once()
+    return jsonify({"status": "ok", "result": result, "state": failover.status()})
 
 
 @app.route("/api/vpn/<string:action>", methods=["POST"])

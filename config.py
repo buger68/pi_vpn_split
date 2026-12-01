@@ -25,6 +25,30 @@ UPSTREAM_STATE_FILE = os.getenv("UPSTREAM_STATE_FILE", "/app/upstream.json")
 # Тип туннеля: "auto" (определяем по имени/конфигу), "wg" (WireGuard) или "awg" (AmneziaWG)
 VPN_TYPE = os.getenv("VPN_TYPE", "auto").lower()
 
+# ------------------------- auto-failover (VLESS vpn0 -> AmneziaWG awg1 -> назад) -------------------------
+# FAILOVER_ENABLED=0 — kill-switch: контроллер не запускается, POST /api/vpn/failover → 409.
+FAILOVER_ENABLED = os.getenv("FAILOVER_ENABLED", "1").lower() not in ("0", "false", "no")
+FAILOVER_PRIMARY = os.getenv("FAILOVER_PRIMARY", "vpn0")
+FAILOVER_SECONDARY = os.getenv("FAILOVER_SECONDARY", "awg1")
+# Период проверки и пороги анти-флаппинга
+FAILOVER_INTERVAL = int(os.getenv("FAILOVER_INTERVAL", "30"))
+FAILOVER_FAIL_THRESHOLD = int(os.getenv("FAILOVER_FAIL_THRESHOLD", "3"))
+FAILOVER_OK_THRESHOLD = int(os.getenv("FAILOVER_OK_THRESHOLD", "3"))
+FAILOVER_COOLDOWN = int(os.getenv("FAILOVER_COOLDOWN", "300"))
+# Проба данных (не «интерфейс up»): TLS-handshake к IP:порт через SO_BINDTODEVICE.
+# TCP-connect через tun vpn0 терминируется локально Xray и не отражает здоровье туннеля.
+FAILOVER_PROBE_IP = os.getenv("FAILOVER_PROBE_IP", "1.1.1.1")
+FAILOVER_PROBE_PORT = int(os.getenv("FAILOVER_PROBE_PORT", "443"))
+FAILOVER_PROBE_TIMEOUT = int(os.getenv("FAILOVER_PROBE_TIMEOUT", "5"))
+# 1 — TLS-handshake после connect, 0 — только TCP-connect (fallback)
+FAILOVER_PROBE_TLS = os.getenv("FAILOVER_PROBE_TLS", "1").lower() not in ("0", "false", "no")
+# bind — SO_BINDTODEVICE, route — временный /32 маршрут (опционально)
+FAILOVER_PROBE_MODE = os.getenv("FAILOVER_PROBE_MODE", "bind").lower()
+# Не проверять первые N секунд после старта (туннель/маршруты ещё поднимаются)
+FAILOVER_STARTUP_GRACE = int(os.getenv("FAILOVER_STARTUP_GRACE", "60"))
+# 1 — только логировать решения, не переключать
+FAILOVER_DRY_RUN = os.getenv("FAILOVER_DRY_RUN", "0").lower() not in ("0", "false", "no")
+
 # Необязательный файл с подписями для upstream'ов, которыми шлюз НЕ управляет сам.
 # Такие интерфейсы (например tun `vpn0` от Xray/VLESS) поднимает внешний сервис,
 # шлюз только маршрутизирует через них трафик. Формат:

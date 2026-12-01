@@ -182,6 +182,27 @@
             </div>
         </div>
         <div class="card">
+            <h2>🛟 Auto-failover (VLESS → AmneziaWG)</h2>
+            <div class="wg-status-grid">
+                <div class="wg-stat"><div class="wg-stat-label">Failover</div><div id="fo-state" class="wg-stat-value">…</div></div>
+                <div class="wg-stat"><div class="wg-stat-label">Текущий</div><div id="fo-current" class="wg-stat-value mono">…</div></div>
+                <div class="wg-stat"><div class="wg-stat-label">Неудач / успехов</div><div id="fo-counters" class="wg-stat-value mono">0 / 0</div></div>
+                <div class="wg-stat"><div class="wg-stat-label">Cooldown</div><div id="fo-cooldown" class="wg-stat-value">—</div></div>
+            </div>
+            <div class="wg-detail-row"><span class="wg-detail-label">Пара</span><span id="fo-pair" class="wg-detail-value mono">…</span></div>
+            <div class="wg-detail-row"><span class="wg-detail-label">Проба</span><span id="fo-probe" class="wg-detail-value mono">…</span></div>
+            <div class="btn-group" style="margin-top:10px;align-items:center;gap:14px">
+                <label style="font-size:13px"><input type="checkbox" id="fo-enabled" onchange="setFailoverEnabled(this.checked)"> включён</label>
+                <label style="font-size:13px"><input type="checkbox" id="fo-dryrun" onchange="setFailoverDryRun(this.checked)"> dry-run</label>
+                <button class="btn btn-outline btn-sm" onclick="checkFailoverNow()">🧪 Проверить сейчас</button>
+            </div>
+            <div style="color:#64748b;font-size:12px;margin-top:6px">
+                При N подряд неудачных проб primary резерв поднимается и проверяется; переключение —
+                только если он здоров. Возврат — после M успешных проб secondary и здорового primary.
+                Cooldown защищает от флаппинга.
+            </div>
+        </div>
+        <div class="card">
             <h2>🔐 Статус</h2>
             <div class="wg-status-grid">
                 <div class="wg-stat"><div class="wg-stat-label">Статус</div><div id="wg-up" class="wg-stat-value wg-status-off">⏳</div></div>
@@ -439,11 +460,54 @@ async function switchUpstream(iface){
         let d = await r.json();
         if(d.error){ showAlert('Ошибка: '+d.error,'error'); }
         else { showAlert('Upstream переключён: '+(d.info||iface),'success'); }
-        loadUpstreams(); loadWGStatus(); loadData();
+        loadUpstreams(); loadWGStatus(); loadData(); loadFailover();
     }catch(e){ showAlert('Ошибка запроса: '+e,'error'); }
 }
 
-loadData();loadWGConfig();loadPresets();loadUpstreams();setInterval(loadData,5000);
+// Auto-failover
+async function loadFailover(){
+    try{
+        let d = await api('/api/vpn/failover');
+        if(d.error) return;
+        document.getElementById('fo-state').textContent =
+            !d.enabled ? 'выключен' : (d.dry_run ? 'включён (dry-run)' : 'включён');
+        document.getElementById('fo-current').textContent = d.current || '—';
+        document.getElementById('fo-counters').textContent =
+            d.fail_count+' / '+d.ok_count+' (порог '+d.fail_threshold+' / '+d.ok_threshold+')';
+        document.getElementById('fo-cooldown').textContent =
+            d.in_cooldown ? ('ещё '+d.cooldown_remaining+' с') : '—';
+        document.getElementById('fo-pair').textContent = (d.primary||'?')+' → '+(d.secondary||'?');
+        let p = d.probe || {};
+        document.getElementById('fo-probe').textContent =
+            (p.ip||'?')+':'+(p.port||'?')+' '+(p.tls?'TLS':'TCP')+' / '+(p.mode||'bind');
+        document.getElementById('fo-enabled').checked = !!d.enabled;
+        document.getElementById('fo-dryrun').checked = !!d.dry_run;
+    }catch(e){ console.error(e); }
+}
+async function setFailover(payload){
+    try{
+        let r = await fetch('/api/vpn/failover',{method:'POST',headers:{'Content-Type':'application/json'},
+            body:JSON.stringify(payload)});
+        let d = await r.json();
+        if(!r.ok || d.error){ showAlert('Ошибка: '+(d.error||r.status),'error'); }
+        loadFailover();
+    }catch(e){ showAlert('Ошибка запроса: '+e,'error'); }
+}
+function setFailoverEnabled(v){ setFailover({enabled:v}); }
+function setFailoverDryRun(v){ setFailover({dry_run:v}); }
+async function checkFailoverNow(){
+    try{
+        let r = await fetch('/api/vpn/failover/check',{method:'POST'});
+        let d = await r.json();
+        if(!r.ok || d.error){ showAlert('Ошибка: '+(d.error||r.status),'error'); return; }
+        let action = ((d.result||{}).action)||'—';
+        showAlert('Проверка failover: '+action,'success');
+        loadFailover(); loadUpstreams(); loadWGStatus();
+    }catch(e){ showAlert('Ошибка запроса: '+e,'error'); }
+}
+
+loadData();loadWGConfig();loadPresets();loadUpstreams();loadFailover();
+setInterval(()=>{loadData();loadFailover();},5000);
 </script>
 </body>
 </html>

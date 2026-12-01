@@ -14,11 +14,17 @@ import threading
 import time
 
 from config import (DNS_PORT, WEB_PORT, WEB_HOST, VPN_INTERFACE, VPN_UPSTREAMS,
-                    UPSTREAM_STATE_FILE)
+                    UPSTREAM_STATE_FILE,
+                    FAILOVER_ENABLED, FAILOVER_PRIMARY, FAILOVER_SECONDARY,
+                    FAILOVER_INTERVAL, FAILOVER_FAIL_THRESHOLD, FAILOVER_OK_THRESHOLD,
+                    FAILOVER_COOLDOWN, FAILOVER_PROBE_IP, FAILOVER_PROBE_PORT,
+                    FAILOVER_PROBE_TIMEOUT, FAILOVER_PROBE_TLS, FAILOVER_PROBE_MODE,
+                    FAILOVER_STARTUP_GRACE, FAILOVER_DRY_RUN)
 from domain_store import DomainStore
 from route_manager import RouteManager
 from dns_server import DNSServer
 from wg_manager import WireGuardManager, available_upstreams, detect_tool, load_upstream_extra
+from failover import FailoverController, Prober
 from web_ui import app as web_app
 import web_ui
 
@@ -26,12 +32,19 @@ running = True
 # Ссылка на DomainStore выставляется в main(): нужна signal_handler'у, чтобы
 # сохранить состояние доменов перед выходом (Docker присылает SIGTERM при рестарте).
 _store = None
+# Ссылка на FailoverController: останавливаем поток при завершении.
+_failover = None
 
 
 def signal_handler(signum, frame):
     global running
     print("\n[MAIN] Получен сигнал завершения...")
     running = False
+    try:
+        if _failover is not None:
+            _failover.stop()
+    except Exception as e:
+        print(f"[MAIN] Не удалось остановить failover: {e}")
     # Без этого терялись последние last_seen/ttl/новые IP, а главное — не было
     # гарантии, что файл цел на момент выхода. save() атомарен (.tmp + replace).
     try:
@@ -66,6 +79,7 @@ def save_state(**kw):
 
 
 def main():
+    global _failover
     print("=" * 56)
     print("   DNS-VPN Gateway (upstream: WireGuard / AmneziaWG)")
     print("=" * 56)
@@ -82,6 +96,10 @@ def main():
     mgr = WireGuardManager(interface=current_iface)
 
     dns = DNSServer(store, rm)
+
+    # контроллер auto-failover создаётся ниже; здесь — чтобы switch_upstream
+    # мог уведомить его о ручном переключении (closure по имени)
+    failover = None
 
     # ---- функция переключения upstream (вызывается из веб-интерфейса) ----
     def resync_routes() -> dict:
@@ -137,7 +155,40 @@ def main():
         report.update({"info": f"upstream = {iface} ({ext_info.get('tool_label') or new_mgr.tool_label})",
                        "started": started})
         print(f"[MAIN] Switch: {report}")
+        # ручное переключение сбрасывает счётчики failover и даёт cooldown
+        if failover is not None:
+            failover.note_manual_switch(iface)
         return report
+
+    # ---- auto-failover (primary VLESS vpn0 -> secondary AmneziaWG awg1) ----
+    if FAILOVER_PRIMARY == FAILOVER_SECONDARY:
+        print(f"[MAIN] Failover выключен: FAILOVER_PRIMARY == FAILOVER_SECONDARY ({FAILOVER_PRIMARY})")
+    elif FAILOVER_SECONDARY not in VPN_UPSTREAMS:
+        print(f"[MAIN] Failover выключен: {FAILOVER_SECONDARY} нет в VPN_UPSTREAMS "
+              f"({', '.join(VPN_UPSTREAMS)})")
+    else:
+        prober = Prober(ip=FAILOVER_PROBE_IP, port=FAILOVER_PROBE_PORT,
+                        timeout=FAILOVER_PROBE_TIMEOUT, tls=FAILOVER_PROBE_TLS,
+                        mode=FAILOVER_PROBE_MODE)
+        failover = FailoverController(
+            primary=FAILOVER_PRIMARY,
+            secondary=FAILOVER_SECONDARY,
+            prober=prober,
+            switch_fn=switch_upstream,
+            get_current=lambda: rm.interface,
+            start_iface=lambda i: WireGuardManager(interface=i).start(),
+            prepare_iface=lambda i: WireGuardManager(interface=i).disable_full_tunnel(),
+            state_get=load_state,
+            state_set=save_state,
+            interval=FAILOVER_INTERVAL,
+            fail_threshold=FAILOVER_FAIL_THRESHOLD,
+            ok_threshold=FAILOVER_OK_THRESHOLD,
+            cooldown=FAILOVER_COOLDOWN,
+            startup_grace=FAILOVER_STARTUP_GRACE,
+            enabled=FAILOVER_ENABLED,
+            dry_run=FAILOVER_DRY_RUN,
+        )
+        _failover = failover
 
     web_ui.domain_store = store
     web_ui.route_manager = rm
@@ -148,6 +199,8 @@ def main():
     web_ui.resync_routes = resync_routes
     web_ui.get_upstreams = lambda: available_upstreams(VPN_UPSTREAMS)
     web_ui.current_upstream = current_iface
+    web_ui.failover = failover
+    web_ui.failover_hard_disabled = not FAILOVER_ENABLED
 
     signal.signal(signal.SIGINT, signal_handler)
     signal.signal(signal.SIGTERM, signal_handler)
@@ -185,6 +238,10 @@ def main():
         applied = rm.apply_static_routes()
         print(f"[MAIN] Статические маршруты: {applied}/{len(static_nets)} подсетей "
               f"через {rm.interface}")
+
+    # auto-failover стартует после настройки маршрутов (иначе проба увидит неготовый egress)
+    if failover is not None and FAILOVER_ENABLED:
+        failover.start()
 
     dns_thread = threading.Thread(target=dns.start, daemon=True)
     dns_thread.start()
