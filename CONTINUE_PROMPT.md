@@ -11,14 +11,21 @@
   клиент `pi-awg` (`10.8.1.7/32`) добавлен в VPS `awg-46915`; `awg1.conf` (`Table = off`,
   Endpoint `177.3.221.161:46915`). Проверено: `vpn0→awg1` → handshake/YouTube 204, назад `vpn0` → 204.
 - Auto-failover: `failover.py` (probe = TLS через `SO_BINDTODEVICE`), API `/api/vpn/failover`,
-  UI-карточка, `tests/test_failover.py` (16 OK). HydraRoute — design-only заметка.
+  UI-карточка, тесты `tests/` (**80 OK**), ревью пройдено (P1 — возврат с мёртвого secondary — исправлен).
+  HydraRoute — design-only заметка.
 - `CONTINUE_PROMPT`/`PLAN` в репо обновлены; `PLAN.md` ведёт задачу 8.
 
-**Осталось:** tester/reviewer → деплой на Pi (`bash /tmp/opencode/deploy_pi.sh --apply`:
-backup → copy → `docker compose build` → `up -d --no-deps dns-vpn-gateway`, короткий рестарт шлюза)
-→ dry-run → боевой `vpn0→awg1→vpn0` → `git push origin main`.
-⚠️ `/home/buger68/dns_vpn_gateway` — **не git**; правки репо ≠ деплой. Перед деплоем — backup.
-⚠️ AWG-бинарники сейчас в контейнере через `docker cp`; после recreate их даст volume `/opt/amneziawg`.
+**Статус 01.12:** tester+reviewer пройдены, правки закоммичены, **репо запушен в GitHub** (`origin/main`).
+**Деплой на Pi отложен по решению пользователя** — прод НЕ менялся (работает старый код).
+Текущий прод: VLESS `vpn0` активен; AmneziaWG-резерв `awg1` настроен и проверен вручную
+(switch `vpn0→awg1`/назад — YouTube 204), сейчас `awg1` опущен; бинарники AWG в контейнере через
+`docker cp`; клиент `pi-awg` на VPS; `awg1.conf` на Pi (старый — `.bak`). Пробу валидировали:
+`vpn0` up → True, `awg1` down/nonexistent → False.
+
+**Включить auto-failover позже:** `bash /tmp/opencode/deploy_pi.sh --apply` (backup → copy →
+`docker compose build` → `up -d --no-deps dns-vpn-gateway`, короткий рестарт) → dry-run →
+боевой `vpn0→awg1→vpn0`. ⚠️ `/home/buger68/dns_vpn_gateway` — не git; перед деплоем backup.
+⚠️ после recreate бинарники AWG даёт volume `/opt/amneziawg`.
 
 ## Обновление 01.12.2026: ⚠️ «Ютуб не грузит» = временное DPI-окно на :443 (сейчас работает; применён fast-fail `tcp_retries2=6`)
 
