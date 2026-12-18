@@ -1,5 +1,68 @@
 # CONTINUE_PROMPT — pi_vpn_split (DNS-based VPN split tunnelling)
 
+## 18.12.2026: 🔄 «видео лагает» = потеря UDP до VPS (awg1) → upstream → `vpn0` + деплой auto-failover
+
+**Симптом:** YouTube и Telegram-видео сильно лагают. При этом малинка и VPS здоровы (Pi load 0.27,
+50 °C; VPS load 0.2, x-ui 5% CPU, наружу 30–250 МБ/с).
+
+**Диагноз (замеры):**
+- `awg1` (AmneziaWG UDP `177.3.221.161:46915`): пачки UDP 40–400Б с Pi (10–200 pps) доходят до VPS
+  на **6–55 из 300** (`tcpdump -w` на VPS, 0 drops by kernel) — потеря 60–95% на пути. Скорость туннеля
+  0.2–1.4 МБ/с с провалами; в логе `tg-ws-proxy-public` 1400–1800 `TimeoutError`/`CF proxy failed` в час.
+- UdpRcvbufErrors на VPS НЕ растут (источник потерь — сеть, не сокет).
+- **TCP до того же VPS — 8.2 МБ/с** (темп-http-сервер на VPS, 50 МБ); панель `:8868` → 404 за 0.15с.
+- UDP DNS на 8.8.8.8/1.1.1.1/9.9.9.9 на 200 pps — 200/200 (UDP как протокол не сломан, режется путь к VPS).
+- **VLESS `vpn0` (TCP 443, REALITY) — работал 5–17 МБ/с** (на 16:54: exit 177.3.221.161, CF 5.9 МБ/с).
+- ⇒ Похоже на DPI/шейпер Ростелекома на UDP-поток AmneziaWG к `177.3.221.161` (13.12 там же резали TCP).
+
+**Сделано 18.12 ~16:57:** `POST /api/vpn/switch {"interface":"vpn0"}` → migrated 1426, failed 0;
+`ip route show table 100` = `default dev vpn0`; nft `oifname vpn0 masquerade` + `maxseg 1360` на месте;
+tgproxy egress = 177.3.221.161; YouTube 204 за 0.8 с; marked-скорость 5–17 МБ/с.
+⚠️ В 16:58 `vpn0` снова ушёл в DPI-окно: `https://177.3.221.161/` → timeout, VLESS socks timeout,
+YouTube 000, но HTTP-панель `:8868` → 404 (значит TCP-путь жив, режется REALITY/443 — как 13.12).
+При этом `tcpdump` на VPS: доходит SYN/ACK + первый сегмент ClientHello (1:1401), второй сегмент
+(1401:1791) теряется — тот же паттерн, что 23.10.
+
+**Деплой auto-failover на Pi (18.12 ~17:10–17:35):**
+- Бэкап прод: `/home/buger68/dns_vpn_gateway.bak-20261218.tar.gz`. Синк репо→prod (9 файлов + template).
+- ⚠️ Полный `docker compose build` не пошёл: тянет `python:3-slim` с Docker Hub ~3 КБ/с (прямой путь зарезан).
+  Собран инкрементально `Dockerfile.incr` («FROM прежнего образа + COPY нового кода») за ~10 с. В репо
+  `Dockerfile.incr` не коммитим — артефакт деплоя.
+- ⚠️ **Фикс compose:** `awg show awg1` в контейнере падал `Unable to access interface: Protocol not supported` —
+  userspace `amneziawg-go` на хосте слушает unix-сокет `/run/amneziawg/awg1.sock`, а он не был смонтирован.
+  Добавлен volume `/run/amneziawg:/run/amneziawg` (в репо `docker-compose.yml`). Без него failover не может
+  переключиться: `switch_upstream` → `WireGuardManager.start()` падал на `config_applied()`.
+- `docker compose up -d --no-deps dns-vpn-gateway` → в логе `[FAILOVER] контроллер запущен: vpn0 -> awg1,
+  интервал 30s, dry_run=False`. API: `GET /api/vpn/failover`, `POST /api/vpn/failover` ({enabled,dry_run}),
+  `POST /api/vpn/failover/check`.
+- **Живой тест:** 17:10 `SIGSTOP` xray-vless-tun → 3 неудачных пробы (`probe vpn0: ... timed out`) →
+  17:15 авто-переключение `vpn0 -> awg1` (cooldown 300 с), YouTube 204 через awg1, egress 177.3.221.161.
+  17:16 `SIGCONT` → 17:26 автопереключение `awg1 -> vpn0` (после cooldown). Через минуту DPI-окно
+  повторилось (17:28) и после cooldown (17:32) failover снова ушёл на awg1. **Оба направления работают.**
+
+**⚠️ Наблюдение по тюнингу (кандидат на доработку):** cooldown 300 с проверяется ДО переключения и
+при текущем мёртвом upstream'е — т.е. после возврата на primary, если он тут же снова упал, шлюз сидит
+на мёртвом до 5 минут (наблюдали 17:28→17:32). Логика: cooldown должен защищать от возврата на
+недавно упавший, а не запрещать уходить с мёртвого. Пороги: interval 30, fail_threshold 3 (~90 с),
+ok_threshold 3 (~90 с), cooldown 300 — в `docker-compose.yml`.
+
+## 13.12.2026: 🔴 DPI-окно на TCP к VPS + upstream переведён на `awg1`
+
+**Симптом:** «прокси ТГ не работает», Telegram/YouTube через шлюз — тоже. На Pi 582 ESTAB + 421 SYN-SENT к `177.3.221.161:443`, на VPS 4097 сокетов `FIN-WAIT-1` от домашнего IP.
+
+**Диагноз (полный, с двух сторон):** провайдер (Ростелеком) **блэкхолит TCP-payload к `177.3.221.161` на любом порту** (443/22/8868), при этом SYN/SYN-ACK/ACK и ICMP проходят, UDP 46915 — работает. Доказательство: `tcpdump` на VPS не видит payload после ACK; панель `:8868` отвечает `404` с 4 внешних нод check-host; через `SO_MARK=1`-сокет в awg1 SSH-banner приходит за 0.32 с. Через ~10–15 минут окно закрылось, `vpn0` снова заработал (301 от Cloudflare), но с флапом.
+⇒ Это не REALITY/SNI/fp/порт и не конфиг сервера. Повторялось 23.10 (`fp=chrome`), 01.12 (окно ~30 мин), 13.12.
+
+**Решение (по согласованию с пользователем):** primary → `awg1` (AmneziaWG UDP 46915, `awg1.service` на Pi), `vpn0` оставлен как резерв (юнит enabled). Детали — `../dns_vpn_gateway/CONTINUE_PROMPT.md`, раздел 13.12.2026. `tgproxy-via-vpn.sh` тоже переведён на `awg1`.
+
+**Управление VPS, когда TCP-блок активен:** `ssh -o "ProxyCommand=ssh raspberry-pi sudo python3 /usr/local/bin/vps-tunnel-proxy.py %h %p" root@177.3.221.161` (python-прокси ставит `SO_MARK=1` → `ip rule fwmark 0x1 → table 100 → awg1`).
+
+**Если снова «VPN не работает» — порядок проверки (5 минут):**
+1. `ip route show table 100` (= `default dev awg1`), `awg show awg1 | grep handshake`.
+2. С Pi: `curl -s -m 5 -o /dev/null -w '%{http_code}' http://177.3.221.161:8868/` — пусто/таймаут = TCP-блок, `404` = путь жив.
+3. `ip route add 1.1.1.1/32 dev vpn0 table 100` + marked-запрос → проверить `vpn0` (потом `ip route del`).
+4. `docker exec tg-ws-proxy-public python -c "import urllib.request;print(urllib.request.urlopen('https://ifconfig.me/ip',timeout=10).read().decode())"` — egress.
+
 ## Задача 8 (01.12.2026): 🔄 AmneziaWG-резерв + auto-failover + реконсиляция репо (в работе)
 
 **Состояние:**

@@ -1,5 +1,29 @@
 # PLAN — pi_vpn_split: upstream WireGuard ↔ AmneziaWG + сокращение маршрутов
 
+## Задача 9 (18.12.2026): 🔄 upstream → vpn0 + деплой auto-failover на Pi
+
+**Симптом:** YouTube/Telegram видео лагает. Диагноз: UDP-путь до VPS (`awg1`, 46915) теряет 60–95% пакетов
+(даже 40Б; TCP до VPS 8.2 МБ/с, VLESS vpn0 6 МБ/с, DNS UDP к 8.8.8.8 без потерь) → awg1 нетранспортабелен.
+Похоже на DPI/шейпер провайдера на UDP-поток AmneziaWG.
+**Решение:** переключить upstream на `vpn0` (сделано 18.12 16:56), затем задеплоить auto-failover
+(код в репо с 01.12, 80 тестов OK, деплой был отложен).
+
+- [x] Ш1. Переключить upstream `awg1 → vpn0` (`POST /api/vpn/switch`), проверить: маршруты 1426→vpn0,
+      nft masquerade/maxseg на vpn0, exit IP, YouTube 204, tgproxy egress.
+- [x] Ш2. Бэкап prod `/home/buger68/dns_vpn_gateway` → `/home/buger68/dns_vpn_gateway.bak-20261218.tar.gz`.
+- [x] Ш3. Синк репо→prod: `config.py, main.py, web_ui.py, route_manager.py, wg_manager.py, failover.py,
+      docker-compose.yml, entrypoint.sh, templates/index.html` (не тронуты `upstream.json`, `data/`, adguard).
+      Доп. фикс: volume `/run/amneziawg:/run/amneziawg` (без него `awg show awg1` в контейнере → `Protocol not supported`).
+- [x] Ш4. Сборка/деплой: полный `docker compose build` тянул `python:3-slim` с Docker Hub ~3 КБ/с (убит),
+      собран инкрементально `Dockerfile.incr` (FROM прежнего образа + COPY кода) за ~10 с; `up -d --no-deps`.
+      `/api/vpn/failover` → enabled=true, primary=vpn0, secondary=awg1, probe 1.1.1.1:443 TLS/bind.
+- [x] Ш5. Живой тест: `SIGSTOP` xray-vless-tun → 3 неудачных пробы → авто-переключение vpn0→awg1
+      (FYI первый заход упал: `awg show awg1` в контейнере не видел сокет → добавлен volume, пересоздан).
+      `SIGCONT` → после cooldown автопереключение awg1→vpn0. Затем DPI-окно на vpn0 повторилось и
+      failover снова ушёл на awg1 (17:32). Наблюдение: в cooldown (300 с) при мёртвом текущем не
+      переключается — до 5 мин деградации (кандидат на тюнинг).
+- [x] Ш6. Обновить `PLAN.md`/`CONTINUE_PROMPT.md` (репо + prod `CONTINUE_PROMPT.md`).
+
 ## Задача 8 (01.12.2026): 🔄 AmneziaWG как резерв + auto-failover + привести репо в порядок
 
 **Цель:** VLESS (`vpn0`) остаётся основным, AmneziaWG (`awg1`) — рабочий резерв с авто-переключением

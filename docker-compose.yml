@@ -60,6 +60,8 @@ services:
       - /etc/wireguard:/etc/wireguard
       # бинарники AmneziaWG (aarch64): amneziawg-go, awg, awg-quick
       - /opt/amneziawg:/opt/amneziawg:ro
+      # control-сокеты userspace amneziawg-go (awg show/awg-quick видят awg1 с хоста)
+      - /run/amneziawg:/run/amneziawg
       # выбранный upstream (переживает перезапуск)
       - ./upstream.json:/app/upstream.json
       # каталог данных: domains.json пишется атомарно (.tmp + os.replace), поэтому
