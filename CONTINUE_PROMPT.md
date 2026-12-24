@@ -1,5 +1,26 @@
 # CONTINUE_PROMPT — pi_vpn_split (DNS-based VPN split tunnelling)
 
+## 24.12.2026: 🔴 «ВПН на малинке сломался» = failover залипал на мёртвом `vpn0` (cooldown) + DPI-окно на :443 → ФИКС ЗАДЕПЛОЕН
+
+**Симптом:** трафик через шлюз (Telegram через `tg-ws-proxy-public`, маршруты table 100) не работает; в логе `tg-ws-proxy-public` пачки `CF proxy failed: TimeoutError()`, WS pool connect TimeoutError.
+
+**Диагноз:**
+- `ip route show table 100` → `default dev vpn0`; `curl --interface vpn0 https://www.google.com/generate_204` → 000/таймаут; `curl --interface awg1 ...` → 204. Панель `:8868` с Pi отвечает `404` за 0.09с (TCP-путь жив) ⇒ снова **DPI-окно на REALITY :443 к 177** (как 13.12 и 18.12).
+- Failover-лог: `primary vpn0 недоступен 3/3` → `переключено на awg1, cooldown 1798134399` → затем `primary vpn0` на 3 пробах ожил → `переключено на vpn0` (auto) → vpn0 тут же снова умер (`probe vpn0: TLS ... timed out`, `4/3`) → и **`action=cooldown`, шлюз залип на мёртвом vpn0** до конца 300-секундного cooldown. Это тот самый баг, что был описан 18.12 («cooldown защищает от возврата, а не запрещает уходить с мёртвого»).
+- Дополнительно обнаружено, что `vpn0` probe иногда флапает: `secondary_down` в статусе — проба TLS до 1.1.1.1:443 через интерфейс иногда таймаутится.
+
+**Сделано (24.12 ~20:52–21:05 MSK):**
+1. Немедленно восстановлен доступ: `POST /api/vpn/switch {"interface":"awg1"}` → `migrated 1605, failed 0`; table 100 = `default dev awg1`; egress контейнера прокси = `177.3.221.161`; tgproxy снова коннектится (WS pool 4 ready).
+2. **Фикс failover (код + тесты, `pi_vpn_split/failover.py`):**
+   - `_check_primary`: убран `if self._in_cooldown(): return cooldown` перед уходом на secondary — с мёртвого primary уходим всегда (dry_run по-прежнему до side effects);
+   - `_check_secondary` (ветка «secondary мёртв»): убрана проверка cooldown перед возвратом на здоровый primary;
+   - cooldown оставлен только в ветке «secondary жив → возврат на primary» (защита от флаппинга).
+   - Тесты: добавлены 2 регрессионных в `tests/test_failover.py`; обновлён `tests/test_failover_extra.py` (кодировал старое поведение); **82 passed**.
+3. **Деплой на Pi:** `failover.py` → `/home/buger68/dns_vpn_gateway/failover.py` (бэкап `failover.py.bak-20261224`), инкрементальная сборка `docker build -f Dockerfile.incr -t dns_vpn_gateway-dns-vpn-gateway:latest .`, `docker compose up -d --no-deps --force-recreate dns-vpn-gateway`. ⚠️ После рестарта контейнера приложение ~1.5–2 мин не слушает 3001 — это нормально: оно сначала делает `dns._refresh_all_managed()` по 77 доменам, потом поднимает Flask (вывод python буферизуется, в `docker logs` сначала тишина).
+4. Проверено после деплоя: контейнер Up, `/api/status` 200 (`upstream: awg1`), `/api/vpn/failover` 200 (enabled, primary vpn0 / secondary awg1), table 100 = awg1, egress `177.3.221.161`, tgproxy WS pool коннектится. Когда DPI-окно закрылось (~21:00 MSK), `vpn0` снова отдаёт 204 — failover вернётся на primary через ok_threshold+cooldown (by design).
+
+**Коммит:** см. `git status`/`git log` в `pi_vpn_split` (правка `failover.py` + тесты; не запушено).
+
 ## 18.12.2026: 🔄 «видео лагает» = потеря UDP до VPS (awg1) → upstream → `vpn0` + деплой auto-failover
 
 **Симптом:** YouTube и Telegram-видео сильно лагают. При этом малинка и VPS здоровы (Pi load 0.27,

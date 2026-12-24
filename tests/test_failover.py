@@ -279,6 +279,31 @@ class TestCooldown(unittest.TestCase):
             self.fo._switching = False
         self.assertNotIn(COOLDOWN_KEY, self.env.state)
 
+    def test_dead_primary_switches_despite_cooldown(self):
+        """Регрессия 24.12.2026: мёртвый primary + активный cooldown → уходим на secondary."""
+        self.env.state[COOLDOWN_KEY] = self.clock.t + 300  # cooldown в будущем
+        self.env.probe_result["vpn0"] = False
+        res = None
+        for _ in range(3):
+            res = self.fo.check_once()
+        self.assertEqual(res["action"], "switch:awg1")
+        self.assertTrue(res["switched"])
+        self.assertEqual(self.env.current, "awg1")
+        self.assertEqual(self.env.switch_calls, ["awg1"])
+
+    def test_dead_secondary_returns_to_primary_despite_cooldown(self):
+        """Регрессия: мёртвый secondary + здоровый primary + cooldown → возврат на primary."""
+        self.env.current = "awg1"
+        self.env.state[COOLDOWN_KEY] = self.clock.t + 300  # cooldown в будущем
+        self.env.probe_result["awg1"] = False
+        res = None
+        for _ in range(3):
+            res = self.fo.check_once()
+        self.assertEqual(res["action"], "switch:vpn0")
+        self.assertTrue(res["switched"])
+        self.assertEqual(self.env.current, "vpn0")
+        self.assertEqual(self.env.switch_calls, ["vpn0"])
+
 
 class TestStatus(unittest.TestCase):
     def test_status_shape(self):

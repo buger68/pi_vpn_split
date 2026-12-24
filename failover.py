@@ -478,11 +478,9 @@ class FailoverController:
                 self._last_action = "primary_fail"
             return {"action": "primary_fail", "fail_count": fail_count, "switched": False}
 
-        # cooldown и dry-run проверяем ДО подъёма резерва (никаких side effects в dry-run)
-        if self._in_cooldown():
-            with self._lock:
-                self._last_action = "cooldown"
-            return {"action": "cooldown", "switched": False}
+        # мёртвый текущий интерфейс не держим: cooldown запрещает только возврат
+        # на недавно упавший primary, но не уход с мёртвого primary.
+        # dry-run проверяем ДО подъёма резерва (никаких side effects в dry-run)
         with self._lock:
             dry_run = self.dry_run
         if dry_run:
@@ -543,10 +541,7 @@ class FailoverController:
                 self._last_action = "secondary_down"
             return {"action": "secondary_down", "primary_ok_count": primary_ok_count,
                     "switched": False}
-        if self._in_cooldown():
-            with self._lock:
-                self._last_action = "cooldown"
-            return {"action": "cooldown", "switched": False}
+        # мёртвый secondary не держим из-за cooldown: возвращаемся на здоровый primary
         return self._do_switch(self.primary)
 
     # ---------- статус ----------

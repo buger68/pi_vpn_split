@@ -117,17 +117,12 @@ class TestCooldownBothDirections(unittest.TestCase):
         self.assertEqual(env.current, "vpn0")
         self.assertEqual(env.switch_calls, ["vpn0"])
 
-        # primary тут же снова упал, secondary здоров — cooldown должен блокировать
+        # primary тут же снова упал, secondary здоров — уходим с мёртвого primary,
+        # cooldown не должен блокировать уход (защищает только возврат на primary)
         env.probe_result["vpn0"] = False
         for _ in range(3):
             res = fo.check_once()
-        self.assertEqual(res["action"], "cooldown")
-        self.assertEqual(env.current, "vpn0")
-        self.assertEqual(env.switch_calls, ["vpn0"])
-
-        clock.advance(301)
-        res = fo.check_once()
-        self.assertTrue(res["switched"])
+        self.assertEqual(res["action"], "switch:awg1")
         self.assertEqual(env.current, "awg1")
         self.assertEqual(env.switch_calls, ["vpn0", "awg1"])
 
