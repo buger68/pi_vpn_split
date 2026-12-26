@@ -1,5 +1,22 @@
 # CONTINUE_PROMPT — pi_vpn_split (DNS-based VPN split tunnelling)
 
+## 26.12.2026: ✅ Мульти-upstream failover (4 кандидата) развёрнут на малинке
+
+**Сделано по плану** `docs/superpowers/plans/2026-12-26-multi-upstream-failover.md` (спек `docs/superpowers/specs/2026-12-24-multi-upstream-failover-design.md`):
+- Кандидаты по приоритету: **`vpn0` (VLESS→177) > `vpn1` (VLESS→13) > `awg1` (AWG→177) > `awg2` (AWG→13)**; env `FAILOVER_UPSTREAMS=vpn0,vpn1,awg1,awg2`, `FAILOVER_INTERVAL=10`, `FAILOVER_FAIL_THRESHOLD=2`, `FAILOVER_OK_THRESHOLD=3`, `FAILOVER_COOLDOWN=180`, `FAILOVER_PROBE_TIMEOUT=3`.
+- `FailoverController` переписан на список кандидатов: параллельные пробы (ThreadPoolExecutor, SO_BINDTODEVICE/TLS), уход с мёртвого current на первый живой по приоритету (cooldown не мешает), upgrade на более приоритетный только после `ok_threshold` успешных проб и истечения cooldown, recovery через `start_iface` только для `awg*` (внешние tun не стартуем), dry-run без side effects, `status()` + `candidates[]`. `main.py`: candidates из `FAILOVER_UPSTREAMS`; ре-резолвинг 77 доменов вынесен в фоновый поток → веб-UI поднимается за ~6 с вместо ~2 мин.
+- Клиенты в панели 177 (нода 13): **`pi-vpn1`** (inbound 3, VLESS) и **`pi-awg2`** (inbound 4, AWG 10.8.1.11/32).
+- На малинке: `/usr/local/etc/xray/vless-tun-13.json` + `xray-vless-tun-13.service` (`vpn1`, 10.99.0.5/30), `/etc/wireguard/awg2.conf` + `awg2.service`; оба `enabled` и активны. `upstream-extra.json` с подписями vpn1/awg2.
+- Деплой шлюза: файлы `failover.py config.py main.py docker-compose.yml upstream-extra.json` → `/home/buger68/dns_vpn_gateway/` (бэкапы `*.bak-20261226`), `docker build -f Dockerfile.incr ...`, recreate; проверить: `/api/vpn/upstreams` показывает 5 интерфейсов, `/api/vpn/failover` — `candidates` из 4.
+- Тесты: **101 passed** (`python3 -m pytest tests -q`), коммиты в `pi_vpn_split` (на main, не запушено): `3d62325`, следующий fix dry-run.
+
+**Живые проверки 26.12 ~16:12–16:20 MSK:**
+- Все 4 интерфейса подняты, egress: `vpn0`/`awg1` → `177.3.221.161`, `vpn1`/`awg2` → `13.143.175.34`.
+- `vpn0` в DPI-окне (проба False) → failover сам поднялся с `awg1` на `vpn1` через 3 тика после grace (`upgrade:vpn1`, table 100→vpn1, egress 13.143.175.34).
+- `systemctl stop xray-vless-tun-13` (vpn1 мёртв при текущем vpn1) → за ~38 с (2 тика по ~10-13 с) `failover:awg1`, table 100→awg1, egress `177.3.221.161`; `systemctl start xray-vless-tun-13` → интерфейс вернулся; upgrade обратно на vpn1 после cooldown 180 с + 3 проб (если vpn0 всё ещё мёртв).
+- ⚠️ Наблюдение: когда текущий tun умирает в момент до переключения, ядро удаляет маршрут в table 100 (он привязан к dev) → маркированный трафик на эти ~20–40 с уходит через main table (egress = домашний WAN IP). Не блокер, но если важна приватность — можно добавить blackhole-маршрут-заглушку в table 100 (отдельной задачей).
+- Заметка: на `vpn1`/13 бывают высокие задержки/флапы пробы (google 204 от 0.3 до 7 с) — на переключения влияет через `ok_threshold`.
+
 ## 24.12.2026: 🔴 «ВПН на малинке сломался» = failover залипал на мёртвом `vpn0` (cooldown) + DPI-окно на :443 → ФИКС ЗАДЕПЛОЕН
 
 **Симптом:** трафик через шлюз (Telegram через `tg-ws-proxy-public`, маршруты table 100) не работает; в логе `tg-ws-proxy-public` пачки `CF proxy failed: TimeoutError()`, WS pool connect TimeoutError.
