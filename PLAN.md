@@ -347,3 +347,11 @@ curl -s --interface vpn0 https://api.ipify.org     # exit IP (должен бы�
 journalctl -u xray-vless-tun -n 20 --no-pager
 ```
 
+
+## 26.12.2026: мульти-upstream failover (4 кандидата) — ВЫПОЛНЕНО
+- [x] Task 1: config/compose/upstream-extra (`FAILOVER_UPSTREAMS=vpn0,vpn1,awg1,awg2`, interval 10, fail 2, ok 3, cooldown 180, timeout 3)
+- [x] Task 2: `FailoverController` на N кандидатов (параллельные пробы, приоритеты, upgrade с cooldown+ok_threshold, уход с мёртвого без cooldown, recovery awg через start_iface, dry-run без side effects, status+candidates)
+- [x] Task 3: `main.py` — candidates + фоновый initial refresh (веб-UI стартует ~6 с)
+- [x] Task 4: шаблоны `vpn1/`, `awg2.conf.example`
+- [x] Task 5: раскатка на Pi (клиенты `pi-vpn1`/`pi-awg2` в панели, `vpn1`/`awg2` интерфейсы, деплой шлюза, живые тесты переключений: `upgrade:vpn1`, `failover:awg1`, возврат на `vpn0`)
+- Тесты: 101 passed. Подробности — `CONTINUE_PROMPT.md` (26.12.2026).
