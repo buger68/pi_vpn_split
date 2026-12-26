@@ -4,5 +4,17 @@
     "endpoint": "177.3.221.161:443",
     "note": "Xray VLESS+Reality (SNI cdn.jsdelivr.net, flow xtls-rprx-vision); tun vpn0 поднимает systemd-сервис xray-vless-tun",
     "hint": "sudo systemctl status xray-vless-tun"
+  },
+  "vpn1": {
+    "tool_label": "VLESS (tun)",
+    "endpoint": "13.143.175.34:443",
+    "note": "Xray VLESS+Reality (SNI www.googletagmanager.com, flow xtls-rprx-vision); tun vpn1 поднимает systemd-сервис xray-vless-tun-13",
+    "hint": "sudo systemctl status xray-vless-tun-13"
+  },
+  "awg2": {
+    "tool_label": "AmneziaWG",
+    "endpoint": "13.143.175.34:42535",
+    "note": "AmneziaWG 3.1 до VPS 13.143.175.34:42535, конфиг /etc/wireguard/awg2.conf",
+    "hint": "sudo systemctl status awg2"
   }
 }

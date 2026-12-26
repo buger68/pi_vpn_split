@@ -17,13 +17,14 @@ EXPECTED_ENV = {
     "FAILOVER_ENABLED": "1",
     "FAILOVER_PRIMARY": "vpn0",
     "FAILOVER_SECONDARY": "awg1",
-    "FAILOVER_INTERVAL": "30",
-    "FAILOVER_FAIL_THRESHOLD": "3",
+    "FAILOVER_UPSTREAMS": "vpn0,vpn1,awg1,awg2",
+    "FAILOVER_INTERVAL": "10",
+    "FAILOVER_FAIL_THRESHOLD": "2",
     "FAILOVER_OK_THRESHOLD": "3",
-    "FAILOVER_COOLDOWN": "300",
+    "FAILOVER_COOLDOWN": "180",
     "FAILOVER_PROBE_IP": "1.1.1.1",
     "FAILOVER_PROBE_PORT": "443",
-    "FAILOVER_PROBE_TIMEOUT": "5",
+    "FAILOVER_PROBE_TIMEOUT": "3",
     "FAILOVER_PROBE_TLS": "1",
     "FAILOVER_PROBE_MODE": "bind",
     "FAILOVER_STARTUP_GRACE": "60",
@@ -60,6 +61,16 @@ class TestComposeFailover(unittest.TestCase):
 
     def test_amneziawg_binaries_volume_readonly(self):
         self.assertIn(f"- {AMNEZIAWG_VOLUME}", self.text)
+
+    def test_upstream_extra_has_vpn1_and_awg2(self):
+        import json
+        path = os.path.join(ROOT, "upstream-extra.json")
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        self.assertIn("vpn1", data)
+        self.assertIn("awg2", data)
+        self.assertEqual(data["vpn1"]["endpoint"], "13.143.175.34:443")
+        self.assertEqual(data["awg2"]["endpoint"], "13.143.175.34:42535")
 
     def test_yaml_parses_and_has_expected_structure(self):
         try:

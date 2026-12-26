@@ -1,0 +1,38 @@
+# AmneziaWG client "pi-awg2" (upstream awg2, VPS 13.143.175.34:42535).
+# Скопируйте в /etc/wireguard/awg2.conf и подставьте реальные ключи:
+#   sudo install -m 600 awg2.conf.example /etc/wireguard/awg2.conf
+#
+# Клиент заведён на VPS 13.143.175.34 (inbound vps13-awg-42535, UDP 42535).
+# ВАЖНО: Table = off — маршрутизацией управляет шлюз (pi_vpn_split).
+
+[Interface]
+PrivateKey = __AWG2_PRIVATE_KEY__
+Address = 10.8.1.11/32
+MTU = 1408
+Table = off
+Jc = 4
+Jmin = 10
+Jmax = 50
+S1 = 12
+S2 = 12
+S3 = 12
+S4 = 12
+H1 = 1
+H2 = 2
+H3 = 3
+H4 = 4
+HeaderProtectionKey = R5A8h3yONkgrIagPvGkhL5Ckt8oal+lC640jP3Z2994=
+RekeyAfterTime = 100-120
+RekeyTimeout = 3-7
+RejectAfterTime = 150-180
+KeepaliveTimeout = 5-15
+MaxHandshakeAttempts = 15-20
+RandomTrailers = on
+DisableCookies = on
+
+[Peer]
+PublicKey = ZOOh8/OULPB1pqiOkgosC2ydy7ZGma4LFIYfV1gJe2E=
+PresharedKey = __AWG2_PSK__
+Endpoint = 13.143.175.34:42535
+AllowedIPs = 0.0.0.0/0, ::/0
+PersistentKeepalive = 25

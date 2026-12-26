@@ -1,0 +1,20 @@
+[Unit]
+Description=Xray VLESS+Reality tun (vpn1) - внешний upstream для dns-vpn-gateway (VPS 13.143.175.34)
+Documentation=file:/home/buger68/dns-vpn/vpn1/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/xray run -c /usr/local/etc/xray/vless-tun-13.json
+# 1) дождаться интерфейса vpn1 и поставить ему адрес (нужен для NAT/masquerade шлюза)
+# 2) если шлюз сейчас работает через vpn1 — попросить его пере-применить маршруты
+#    (при рестарте сервиса tun пересоздаётся и точечные маршруты в ядре исчезают)
+ExecStartPost=/bin/sh -c 'for i in $(seq 1 20); do ip link show vpn1 >/dev/null 2>&1 && break; sleep 0.5; done; ip addr replace 10.99.0.5/30 dev vpn1; ip link set vpn1 up'
+ExecStartPost=/bin/sh -c 'sleep 2; cur=$(curl -s --max-time 5 http://127.0.0.1:3001/api/vpn/upstreams 2>/dev/null | tr -d " " | grep -o "\"current\":\"[^\"]*\"" | cut -d: -f2 | tr -d "\""); if [ "$cur" = "vpn1" ]; then curl -s --max-time 10 -X POST -H "Content-Type: application/json" -d "{\"interface\":\"vpn1\"}" http://127.0.0.1:3001/api/vpn/resync || true; fi'
+ExecStop=/bin/sh -c 'ip link delete vpn1 2>/dev/null || true'
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

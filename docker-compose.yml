@@ -22,7 +22,7 @@ services:
       # wg0 — WireGuard, awg1 — AmneziaWG, vpn0 — внешний tun от Xray/VLESS
       # (vpn0 поднимает systemd-сервис xray-vless-tun, шлюз только маршрутизирует)
       - VPN_INTERFACE=vpn0
-      - VPN_UPSTREAMS=wg0,awg1,vpn0
+      - VPN_UPSTREAMS=wg0,awg1,vpn0,vpn1,awg2
       # auto | wg | awg (обычно auto: определяем по имени/конфигу)
       - VPN_TYPE=auto
       - UPSTREAM_STATE_FILE=/app/upstream.json
@@ -38,17 +38,18 @@ services:
       - LAN_FORWARD_ENABLED=1
       - LAN_IFACE=eth0
       - LAN_NET=192.168.0.0/24
-      # auto-failover: VLESS tun vpn0 -> AmneziaWG awg1 -> назад
+      # auto-failover: пул кандидатов по приоритету vpn0 > vpn1 > awg1 > awg2
       - FAILOVER_ENABLED=1
       - FAILOVER_PRIMARY=vpn0
       - FAILOVER_SECONDARY=awg1
-      - FAILOVER_INTERVAL=30
-      - FAILOVER_FAIL_THRESHOLD=3
+      - FAILOVER_UPSTREAMS=vpn0,vpn1,awg1,awg2
+      - FAILOVER_INTERVAL=10
+      - FAILOVER_FAIL_THRESHOLD=2
       - FAILOVER_OK_THRESHOLD=3
-      - FAILOVER_COOLDOWN=300
+      - FAILOVER_COOLDOWN=180
       - FAILOVER_PROBE_IP=1.1.1.1
       - FAILOVER_PROBE_PORT=443
-      - FAILOVER_PROBE_TIMEOUT=5
+      - FAILOVER_PROBE_TIMEOUT=3
       - FAILOVER_PROBE_TLS=1
       - FAILOVER_PROBE_MODE=bind
       - FAILOVER_STARTUP_GRACE=60

@@ -51,7 +51,7 @@ def make_extra(**overrides):
 
 class TestCounterReset(unittest.TestCase):
     def test_primary_success_resets_fail_count(self):
-        env, clock, fo = make_extra()
+        env, clock, fo = make_extra(fail_threshold=3)
         env.probe_result["vpn0"] = False
         for _ in range(2):
             fo.check_once()
@@ -59,40 +59,46 @@ class TestCounterReset(unittest.TestCase):
 
         env.probe_result["vpn0"] = True
         res = fo.check_once()
-        self.assertEqual(res["action"], "primary_ok")
+        self.assertEqual(res["action"], "candidate_ok")
         self.assertEqual(fo.status()["fail_count"], 0)
 
         # после сброса снова нужны полные N фейлов, а не один
         env.probe_result["vpn0"] = False
         for _ in range(2):
             res = fo.check_once()
-        self.assertEqual(res["action"], "primary_fail")
+        self.assertEqual(res["action"], "candidate_fail")
         self.assertEqual(env.switch_calls, [])
         self.assertEqual(fo.status()["fail_count"], 2)
 
     def test_secondary_failure_resets_ok_count(self):
-        env, clock, fo = make_extra(env=EnvExtra(current="awg1"))
+        env, clock, fo = make_extra(env=EnvExtra(current="awg1"),
+                                    candidates=["vpn0", "awg1"])
+        env.probe_result["vpn0"] = False  # чтобы не было upgrade на vpn0
         for _ in range(2):
-            fo.check_once()
+            res = fo.check_once()
+        self.assertEqual(res["action"], "candidate_ok")
         self.assertEqual(fo.status()["ok_count"], 2)
 
         env.probe_result["awg1"] = False
         res = fo.check_once()
-        self.assertEqual(res["action"], "secondary_down")
+        self.assertEqual(res["action"], "candidate_fail")
         self.assertEqual(fo.status()["ok_count"], 0)
 
         env.probe_result["awg1"] = True
         res = fo.check_once()
-        self.assertEqual(res["action"], "secondary_ok")
+        self.assertEqual(res["action"], "candidate_ok")
         self.assertEqual(fo.status()["ok_count"], 1)
 
     def test_primary_still_down_resets_ok_count(self):
-        env, clock, fo = make_extra(env=EnvExtra(current="awg1"))
+        env, clock, fo = make_extra(env=EnvExtra(current="awg1"),
+                                    candidates=["vpn0", "awg1"])
         env.probe_result["vpn0"] = False
         for _ in range(3):
             res = fo.check_once()
-        self.assertEqual(res["action"], "primary_still_down")
-        self.assertEqual(fo.status()["ok_count"], 0)
+        self.assertEqual(res["action"], "candidate_ok")
+        cands = {c["name"]: c for c in fo.status()["candidates"]}
+        self.assertEqual(cands["vpn0"]["ok_count"], 0)
+        self.assertEqual(cands["vpn0"]["fail_count"], 3)
         self.assertEqual(env.switch_calls, [])
 
     def test_other_interface_resets_counters_and_ignores(self):
@@ -110,28 +116,29 @@ class TestCounterReset(unittest.TestCase):
 class TestCooldownBothDirections(unittest.TestCase):
     def test_cooldown_blocks_reverse_switch_after_return(self):
         env, clock, fo = make_extra(env=EnvExtra(current="awg1"))
-        # возврат на primary: 3 успеха secondary + здоровая проба primary
+        # возврат на приоритетный vpn0 после ok_threshold успешных проб
         for _ in range(3):
             res = fo.check_once()
         self.assertTrue(res["switched"])
+        self.assertEqual(res["action"], "upgrade:vpn0")
         self.assertEqual(env.current, "vpn0")
         self.assertEqual(env.switch_calls, ["vpn0"])
 
-        # primary тут же снова упал, secondary здоров — уходим с мёртвого primary,
-        # cooldown не должен блокировать уход (защищает только возврат на primary)
+        # primary тут же снова упал, остальные здоровы — уходим с мёртвого primary,
+        # cooldown не должен блокировать уход (защищает только возврат на приоритетный)
         env.probe_result["vpn0"] = False
-        for _ in range(3):
+        for _ in range(2):
             res = fo.check_once()
-        self.assertEqual(res["action"], "switch:awg1")
-        self.assertEqual(env.current, "awg1")
-        self.assertEqual(env.switch_calls, ["vpn0", "awg1"])
+        self.assertEqual(res["action"], "failover:vpn1")
+        self.assertEqual(env.current, "vpn1")
+        self.assertEqual(env.switch_calls, ["vpn0", "vpn1"])
 
     def test_cooldown_persists_across_controller_restart(self):
         env, clock, fo = make_extra()
         env.probe_result["vpn0"] = False
-        for _ in range(3):
+        for _ in range(2):
             fo.check_once()
-        self.assertEqual(env.current, "awg1")
+        self.assertEqual(env.current, "vpn1")
         self.assertIn(COOLDOWN_KEY, env.state)
 
         # «рестарт контейнера»: новый контроллер, тот же upstream.json
@@ -140,8 +147,8 @@ class TestCooldownBothDirections(unittest.TestCase):
         for _ in range(3):
             res = fo2.check_once()
         self.assertEqual(res["action"], "cooldown")
-        self.assertEqual(env.current, "awg1")
-        self.assertEqual(env.switch_calls, ["awg1"])
+        self.assertEqual(env.current, "vpn1")
+        self.assertEqual(env.switch_calls, ["vpn1"])
 
 
 class TestSecondaryDownLogic(unittest.TestCase):
@@ -186,18 +193,18 @@ class TestSwitchAndStartEdgeCases(unittest.TestCase):
 
         fo.switch_fn = switch_and_note
         env.probe_result["vpn0"] = False
-        for _ in range(3):
+        for _ in range(2):
             res = fo.check_once()
         self.assertTrue(res["switched"])
-        self.assertEqual(env.current, "awg1")
+        self.assertEqual(env.current, "vpn1")
         st = fo.status()
-        self.assertEqual(st["last_switch"]["to"], "awg1")
+        self.assertEqual(st["last_switch"]["to"], "vpn1")
         self.assertFalse(st["last_switch"]["manual"])
 
     def test_no_switch_fn_reports_switch_error(self):
         env, clock, fo = make_extra(switch_fn=None)
         env.probe_result["vpn0"] = False
-        for _ in range(3):
+        for _ in range(2):
             res = fo.check_once()
         self.assertEqual(res["action"], "switch_error")
         self.assertIn("switch_fn", res["error"])
@@ -206,27 +213,25 @@ class TestSwitchAndStartEdgeCases(unittest.TestCase):
 
     def test_start_exception_does_not_crash_and_skips_prepare(self):
         env, clock, fo = make_extra()
-        env.probe_result["vpn0"] = False
+        env.probe_result = {name: False for name in ("vpn0", "vpn1", "awg1", "awg2")}
         env.start_raises = True
-        for _ in range(3):
+        for _ in range(2):
             res = fo.check_once()
-        # start упал — исключение проглочено, prepare не вызывается,
-        # но если secondary реально доступен по probe, switch всё равно происходит
-        self.assertTrue(res["switched"])
-        self.assertEqual(env.start_calls, ["awg1"])
+        # start упал — исключение проглочено, prepare не вызывается, switch нет
+        self.assertEqual(res["action"], "all_down")
+        self.assertIn("vpn1", env.start_calls)
         self.assertEqual(env.prepare_calls, [])
-        self.assertEqual(env.current, "awg1")
+        self.assertEqual(env.current, "vpn0")
 
     def test_prepare_exception_does_not_crash(self):
         env, clock, fo = make_extra()
         env.probe_result["vpn0"] = False
         env.prepare_raises = True
-        for _ in range(3):
+        for _ in range(2):
             res = fo.check_once()
         self.assertTrue(res["switched"])
-        self.assertEqual(env.start_calls, ["awg1"])
-        self.assertEqual(env.prepare_calls, ["awg1"])
-        self.assertEqual(env.current, "awg1")
+        self.assertEqual(env.prepare_calls, ["vpn1"])
+        self.assertEqual(env.current, "vpn1")
 
     def test_dry_run_does_not_start_or_prepare_secondary(self):
         """README: dry-run — «только логировать решения, не переключать».
@@ -235,7 +240,7 @@ class TestSwitchAndStartEdgeCases(unittest.TestCase):
         """
         env, clock, fo = make_extra(dry_run=True)
         env.probe_result["vpn0"] = False
-        for _ in range(3):
+        for _ in range(2):
             res = fo.check_once()
         self.assertEqual(res["action"], "dry_run")
         self.assertEqual(env.switch_calls, [])
@@ -257,7 +262,7 @@ class TestSwitchAndStartEdgeCases(unittest.TestCase):
         fo = make(env, clock, switch_fn=boom)
         env.probe_result["vpn0"] = False
         try:
-            for _ in range(3):
+            for _ in range(2):
                 res = fo.check_once()
         except Exception as exc:  # noqa: BLE001 - фиксируем текущее поведение
             self.fail(f"switch_fn exception propagated: {exc!r}")
@@ -303,11 +308,11 @@ class TestStatusAndStateErrors(unittest.TestCase):
 
         fo = make(env, Clock(), state_set=broken_set)
         env.probe_result["vpn0"] = False
-        for _ in range(3):
+        for _ in range(2):
             res = fo.check_once()
         self.assertTrue(res["switched"])
-        self.assertEqual(env.current, "awg1")
-        self.assertEqual(fo.status()["last_action"], "switch:awg1")
+        self.assertEqual(env.current, "vpn1")
+        self.assertEqual(fo.status()["last_action"], "failover:vpn1")
 
 
 class TestLogger(unittest.TestCase):
@@ -375,22 +380,21 @@ class TestLocalStateAndLifecycle(unittest.TestCase):
     def test_start_iface_none_is_allowed(self):
         env, clock, fo = make_extra(start_iface=None)
         env.probe_result["vpn0"] = False
-        for _ in range(3):
+        for _ in range(2):
             res = fo.check_once()
         self.assertTrue(res["switched"])
-        self.assertEqual(env.prepare_calls, [])
-        self.assertEqual(env.current, "awg1")
+        self.assertEqual(env.current, "vpn1")
 
-    def test_start_returning_false_still_prepares_and_switches(self):
+    def test_start_returning_false_skips_candidate_in_recovery(self):
         env, clock, fo = make_extra()
-        env.probe_result["vpn0"] = False
+        env.probe_result = {name: False for name in ("vpn0", "vpn1", "awg1", "awg2")}
         env.start_result = False  # не tuple: сработает else-ветка с warning
-        for _ in range(3):
+        for _ in range(2):
             res = fo.check_once()
-        self.assertTrue(res["switched"])
-        self.assertEqual(env.start_calls, ["awg1"])
-        self.assertEqual(env.prepare_calls, ["awg1"])
-        self.assertEqual(env.current, "awg1")
+        self.assertEqual(res["action"], "all_down")
+        self.assertIn("vpn1", env.start_calls)
+        self.assertEqual(env.prepare_calls, [])
+        self.assertEqual(env.current, "vpn0")
 
 
 class FakeSock:

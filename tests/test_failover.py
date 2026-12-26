@@ -8,6 +8,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from failover import COOLDOWN_KEY, FailoverController  # noqa: E402
 
+CANDIDATES = ["vpn0", "vpn1", "awg1", "awg2"]
+
 
 class Clock:
     def __init__(self, t=1000.0):
@@ -39,7 +41,8 @@ class Env:
 
     def __init__(self, current="vpn0"):
         self.current = current
-        self.probe_result = {"vpn0": True, "awg1": True}
+        # по умолчанию все кандидаты живы; тест выставляет False нужным
+        self.probe_result = {name: True for name in CANDIDATES}
         self.probe_calls = []
         self.probe_raises = set()
         self.switch_calls = []
@@ -52,7 +55,7 @@ class Env:
         self.probe_calls.append(iface)
         if iface in self.probe_raises:
             raise RuntimeError("probe boom")
-        return self.probe_result.get(iface, False)
+        return self.probe_result.get(iface, True)
 
     def switch(self, iface):
         self.switch_calls.append(iface)
@@ -80,8 +83,7 @@ class Env:
 
 def make(env, clock, **overrides):
     params = dict(
-        primary="vpn0",
-        secondary="awg1",
+        candidates=list(CANDIDATES),
         prober=env.prober,
         switch_fn=env.switch,
         get_current=env.get,
@@ -89,10 +91,10 @@ def make(env, clock, **overrides):
         prepare_iface=env.prepare,
         state_get=env.state_get,
         state_set=env.state_set,
-        interval=30,
-        fail_threshold=3,
+        interval=10,
+        fail_threshold=2,
         ok_threshold=3,
-        cooldown=300,
+        cooldown=180,
         startup_grace=0,
         enabled=True,
         dry_run=False,
@@ -104,7 +106,7 @@ def make(env, clock, **overrides):
     return FailoverController(**params)
 
 
-class TestPrimaryFailover(unittest.TestCase):
+class TestCandidateFailover(unittest.TestCase):
     def setUp(self):
         self.env = Env()
         self.clock = Clock()
@@ -112,61 +114,81 @@ class TestPrimaryFailover(unittest.TestCase):
 
     def test_below_threshold_does_not_switch(self):
         self.env.probe_result["vpn0"] = False
+        res = self.fo.check_once()
+        self.assertEqual(res["action"], "candidate_fail")
+        self.assertFalse(res["switched"])
+        self.assertEqual(self.env.switch_calls, [])
+        self.assertEqual(self.fo.status()["fail_count"], 1)
+
+    def test_threshold_switches_to_first_healthy_by_priority(self):
+        self.env.probe_result["vpn0"] = False
+        res = None
         for _ in range(2):
             res = self.fo.check_once()
-            self.assertFalse(res["switched"])
-        self.assertEqual(res["action"], "primary_fail")
-        self.assertEqual(self.env.switch_calls, [])
-        self.assertEqual(self.fo.status()["fail_count"], 2)
-
-    def test_threshold_switches_to_secondary(self):
-        self.env.probe_result["vpn0"] = False
-        for _ in range(3):
-            res = self.fo.check_once()
         self.assertTrue(res["switched"])
-        self.assertEqual(self.env.switch_calls, ["awg1"])
-        self.assertEqual(self.env.current, "awg1")
-        # резерв поднимается и готовится до переключения
-        self.assertEqual(self.env.start_calls, ["awg1"])
-        self.assertEqual(self.env.prepare_calls, ["awg1"])
+        self.assertEqual(res["action"], "failover:vpn1")
+        self.assertEqual(self.env.switch_calls, ["vpn1"])
+        self.assertEqual(self.env.current, "vpn1")
         self.assertIn(COOLDOWN_KEY, self.env.state)
 
-    def test_secondary_down_does_not_switch(self):
+    def test_skips_dead_candidates_by_priority(self):
         self.env.probe_result["vpn0"] = False
-        self.env.probe_result["awg1"] = False
+        self.env.probe_result["vpn1"] = False
+        res = None
+        for _ in range(2):
+            res = self.fo.check_once()
+        self.assertEqual(res["action"], "failover:awg1")
+        self.assertEqual(self.env.current, "awg1")
+
+    def test_falls_to_awg2_when_vless_and_awg1_dead(self):
+        self.env.probe_result.update({"vpn0": False, "vpn1": False, "awg1": False})
+        res = None
+        for _ in range(2):
+            res = self.fo.check_once()
+        self.assertEqual(res["action"], "failover:awg2")
+        self.assertEqual(self.env.current, "awg2")
+
+    def test_all_down_no_switch(self):
+        self.env.probe_result = {name: False for name in CANDIDATES}
         res = None
         for _ in range(4):
             res = self.fo.check_once()
-        self.assertEqual(res["action"], "both_down")
+        self.assertEqual(res["action"], "all_down")
         self.assertEqual(self.env.switch_calls, [])
         self.assertEqual(self.env.current, "vpn0")
 
+    def test_all_candidates_probed_each_tick(self):
+        self.fo.check_once()
+        self.assertEqual(set(self.env.probe_calls), set(CANDIDATES))
+
     def test_probe_exception_is_failure(self):
         self.env.probe_raises.add("vpn0")
-        for _ in range(3):
+        for _ in range(2):
             res = self.fo.check_once()
         self.assertTrue(res["switched"])
-        self.assertEqual(self.env.switch_calls, ["awg1"])
+        self.assertEqual(self.env.switch_calls, ["vpn1"])
 
     def test_switch_error_does_not_set_cooldown(self):
         self.env.probe_result["vpn0"] = False
         self.env.switch_error = "boom"
         res = None
-        for _ in range(3):
+        for _ in range(2):
             res = self.fo.check_once()
         self.assertEqual(res["action"], "switch_error")
         self.assertFalse(res["switched"])
         self.assertNotIn(COOLDOWN_KEY, self.env.state)
         self.assertEqual(self.env.current, "vpn0")
 
-    def test_dry_run_does_not_switch(self):
+    def test_dry_run_does_not_switch_or_prepare(self):
         self.env.probe_result["vpn0"] = False
         self.fo = make(self.env, self.clock, dry_run=True)
         res = None
-        for _ in range(3):
+        for _ in range(2):
             res = self.fo.check_once()
         self.assertEqual(res["action"], "dry_run")
+        self.assertTrue(res.get("would_switch"))
         self.assertEqual(self.env.switch_calls, [])
+        self.assertEqual(self.env.prepare_calls, [])
         self.assertEqual(self.env.current, "vpn0")
         self.assertNotIn(COOLDOWN_KEY, self.env.state)
 
@@ -189,46 +211,162 @@ class TestPrimaryFailover(unittest.TestCase):
         self.fo.check_once()
         self.assertTrue(self.env.probe_calls)
 
+    def test_other_interface_ignored(self):
+        self.env.current = "wg0"
+        for _ in range(3):
+            res = self.fo.check_once()
+        self.assertEqual(res["action"], "other")
+        self.assertEqual(self.env.switch_calls, [])
+        self.assertEqual(self.fo.status()["fail_count"], 0)
 
-class TestSwitchBack(unittest.TestCase):
+
+class TestUpgrade(unittest.TestCase):
     def setUp(self):
         self.env = Env(current="awg1")
         self.clock = Clock()
         self.fo = make(self.env, self.clock)
 
-    def test_returns_when_primary_healthy(self):
+    def test_returns_to_higher_priority_after_ok_threshold(self):
         res = None
         for _ in range(3):
             res = self.fo.check_once()
         self.assertTrue(res["switched"])
+        self.assertEqual(res["action"], "upgrade:vpn0")
         self.assertEqual(self.env.switch_calls, ["vpn0"])
         self.assertEqual(self.env.current, "vpn0")
 
     def test_no_return_while_primary_dead(self):
         self.env.probe_result["vpn0"] = False
-        actions = []
-        for _ in range(5):
-            actions.append(self.fo.check_once()["action"])
-        self.assertIn("primary_still_down", actions)
-        self.assertEqual(self.env.switch_calls, [])
-        self.assertEqual(self.env.current, "awg1")
-
-    def test_returns_when_secondary_dead_and_primary_healthy(self):
-        """Мёртвый secondary не должен удерживать трафик: возвращаемся на primary."""
-        self.env.probe_result["awg1"] = False
-        results = [self.fo.check_once() for _ in range(3)]
-        self.assertTrue(results[-1]["switched"])
-        self.assertEqual(self.env.switch_calls, ["vpn0"])
-        self.assertEqual(self.env.current, "vpn0")
-
-    def test_stays_on_secondary_when_both_dead(self):
-        self.env.probe_result["awg1"] = False
-        self.env.probe_result["vpn0"] = False
+        self.env.probe_result["vpn1"] = False
+        res = None
         for _ in range(5):
             res = self.fo.check_once()
-        self.assertEqual(res["action"], "secondary_down")
+        self.assertEqual(res["action"], "candidate_ok")
         self.assertEqual(self.env.switch_calls, [])
         self.assertEqual(self.env.current, "awg1")
+
+    def test_falls_to_vpn1_when_vpn0_dead(self):
+        self.env.probe_result["vpn0"] = False
+        res = None
+        for _ in range(3):
+            res = self.fo.check_once()
+        self.assertEqual(res["action"], "upgrade:vpn1")
+        self.assertEqual(self.env.current, "vpn1")
+
+    def test_cooldown_blocks_upgrade(self):
+        self.env.state[COOLDOWN_KEY] = self.clock.t + 300
+        res = None
+        for _ in range(4):
+            res = self.fo.check_once()
+        self.assertEqual(res["action"], "cooldown")
+        self.assertEqual(self.env.switch_calls, [])
+        self.assertEqual(self.env.current, "awg1")
+        self.clock.advance(301)
+        res = self.fo.check_once()
+        self.assertTrue(res["switched"])
+        self.assertEqual(res["action"], "upgrade:vpn0")
+        self.assertEqual(self.env.current, "vpn0")
+
+    def test_dead_current_switches_despite_cooldown(self):
+        """Регрессия 24.12.2026: мёртвый current + активный cooldown → уходим на живой."""
+        self.env.state[COOLDOWN_KEY] = self.clock.t + 300
+        self.env.probe_result["awg1"] = False
+        res = None
+        for _ in range(2):
+            res = self.fo.check_once()
+        self.assertEqual(res["action"], "failover:vpn0")
+        self.assertTrue(res["switched"])
+        self.assertEqual(self.env.current, "vpn0")
+
+    def test_dead_secondary_returns_to_primary_despite_cooldown(self):
+        """Регрессия: мёртвый secondary + здоровый primary + cooldown → возврат на primary."""
+        self.env.current = "vpn1"
+        self.env.state[COOLDOWN_KEY] = self.clock.t + 300
+        self.env.probe_result["vpn1"] = False
+        res = None
+        for _ in range(2):
+            res = self.fo.check_once()
+        self.assertEqual(res["action"], "failover:vpn0")
+        self.assertTrue(res["switched"])
+        self.assertEqual(self.env.current, "vpn0")
+
+
+class TestStartRecovery(unittest.TestCase):
+    def test_start_and_reprobe_used_when_no_healthy_candidate(self):
+        env = Env()
+        env.probe_result = {name: False for name in CANDIDATES}
+
+        def start(iface):
+            env.start_calls.append(iface)
+            if iface == "awg1":
+                env.probe_result["awg1"] = True
+                return True, "ok"
+            return False, "нет конфига"
+
+        fo = make(env, Clock(), start_iface=start)
+        res = None
+        for _ in range(2):
+            res = fo.check_once()
+        self.assertEqual(res["action"], "failover:awg1")
+        self.assertIn("vpn1", env.start_calls)
+        self.assertIn("awg1", env.start_calls)
+        self.assertEqual(env.current, "awg1")
+        self.assertEqual(env.prepare_calls, ["awg1"])
+
+    def test_dead_awg_current_retried_via_start(self):
+        env = Env(current="awg1")
+        env.probe_result = {name: False for name in CANDIDATES}
+
+        def start(iface):
+            env.start_calls.append(iface)
+            if iface == "awg1":
+                env.probe_result["awg1"] = True
+                return True, "ok"
+            return False, "нет конфига"
+
+        fo = make(env, Clock(), start_iface=start)
+        res = None
+        for _ in range(2):
+            res = fo.check_once()
+        self.assertEqual(res["action"], "candidate_ok")  # переключения нет, остаёмся на awg1
+        self.assertIn("awg1", env.start_calls)
+        self.assertEqual(env.switch_calls, [])
+
+    def test_start_exception_does_not_crash(self):
+        env = Env()
+        env.probe_result = {name: False for name in CANDIDATES}
+
+        def start(iface):
+            env.start_calls.append(iface)
+            raise RuntimeError("start boom")
+
+        fo = make(env, Clock(), start_iface=start)
+        for _ in range(2):
+            res = fo.check_once()
+        self.assertEqual(res["action"], "all_down")
+        self.assertEqual(env.switch_calls, [])
+
+    def test_start_iface_none_gives_all_down(self):
+        env = Env()
+        env.probe_result = {name: False for name in CANDIDATES}
+        fo = make(env, Clock(), start_iface=None)
+        for _ in range(2):
+            res = fo.check_once()
+        self.assertEqual(res["action"], "all_down")
+
+    def test_prepare_exception_does_not_crash(self):
+        env = Env()
+        env.probe_result["vpn0"] = False
+
+        def prepare(iface):
+            env.prepare_calls.append(iface)
+            raise RuntimeError("prepare boom")
+
+        fo = make(env, Clock(), prepare_iface=prepare)
+        for _ in range(2):
+            res = fo.check_once()
+        self.assertTrue(res["switched"])
+        self.assertEqual(env.current, "vpn1")
 
 
 class TestCooldown(unittest.TestCase):
@@ -237,27 +375,41 @@ class TestCooldown(unittest.TestCase):
         self.clock = Clock()
         self.fo = make(self.env, self.clock)
 
-    def test_cooldown_blocks_and_is_persisted(self):
+    def test_cooldown_blocks_upgrade_and_is_persisted(self):
         self.env.probe_result["vpn0"] = False
-        for _ in range(3):
+        for _ in range(2):
             self.fo.check_once()
-        self.assertEqual(self.env.current, "awg1")
+        self.assertEqual(self.env.current, "vpn1")
         until = self.env.state[COOLDOWN_KEY]
-        self.assertAlmostEqual(until, self.clock.t + 300)
+        self.assertAlmostEqual(until, self.clock.t + 180)
 
         # primary восстановился, но cooldown ещё идёт
         self.env.probe_result["vpn0"] = True
         for _ in range(4):
             res = self.fo.check_once()
         self.assertEqual(res["action"], "cooldown")
-        self.assertEqual(self.env.current, "awg1")
-        self.assertEqual(self.env.switch_calls, ["awg1"])
+        self.assertEqual(self.env.current, "vpn1")
+        self.assertEqual(self.env.switch_calls, ["vpn1"])
 
         # cooldown истёк — возвращаемся
-        self.clock.advance(301)
+        self.clock.advance(181)
         res = self.fo.check_once()
         self.assertTrue(res["switched"])
         self.assertEqual(self.env.current, "vpn0")
+
+    def test_cooldown_persists_across_controller_restart(self):
+        self.env.probe_result["vpn0"] = False
+        for _ in range(2):
+            self.fo.check_once()
+        self.assertEqual(self.env.current, "vpn1")
+        self.assertIn(COOLDOWN_KEY, self.env.state)
+
+        fo2 = make(self.env, self.clock)
+        self.env.probe_result["vpn0"] = True
+        for _ in range(3):
+            res = fo2.check_once()
+        self.assertEqual(res["action"], "cooldown")
+        self.assertEqual(self.env.current, "vpn1")
 
     def test_manual_switch_sets_cooldown_and_resets(self):
         self.env.probe_result["vpn0"] = False
@@ -279,30 +431,26 @@ class TestCooldown(unittest.TestCase):
             self.fo._switching = False
         self.assertNotIn(COOLDOWN_KEY, self.env.state)
 
-    def test_dead_primary_switches_despite_cooldown(self):
-        """Регрессия 24.12.2026: мёртвый primary + активный cooldown → уходим на secondary."""
-        self.env.state[COOLDOWN_KEY] = self.clock.t + 300  # cooldown в будущем
-        self.env.probe_result["vpn0"] = False
-        res = None
-        for _ in range(3):
-            res = self.fo.check_once()
-        self.assertEqual(res["action"], "switch:awg1")
-        self.assertTrue(res["switched"])
-        self.assertEqual(self.env.current, "awg1")
-        self.assertEqual(self.env.switch_calls, ["awg1"])
+    def test_switch_fn_calling_note_manual_is_ignored(self):
+        env = Env()
+        clock = Clock()
+        fo = make(env, clock)
 
-    def test_dead_secondary_returns_to_primary_despite_cooldown(self):
-        """Регрессия: мёртвый secondary + здоровый primary + cooldown → возврат на primary."""
-        self.env.current = "awg1"
-        self.env.state[COOLDOWN_KEY] = self.clock.t + 300  # cooldown в будущем
-        self.env.probe_result["awg1"] = False
-        res = None
-        for _ in range(3):
-            res = self.fo.check_once()
-        self.assertEqual(res["action"], "switch:vpn0")
+        def switch_and_note(iface):
+            env.switch_calls.append(iface)
+            env.current = iface
+            fo.note_manual_switch(iface)
+            return {"changed": True, "old": "vpn0", "new": iface}
+
+        fo.switch_fn = switch_and_note
+        env.probe_result["vpn0"] = False
+        for _ in range(2):
+            res = fo.check_once()
         self.assertTrue(res["switched"])
-        self.assertEqual(self.env.current, "vpn0")
-        self.assertEqual(self.env.switch_calls, ["vpn0"])
+        self.assertEqual(env.current, "vpn1")
+        st = fo.status()
+        self.assertEqual(st["last_switch"]["to"], "vpn1")
+        self.assertFalse(st["last_switch"]["manual"])
 
 
 class TestStatus(unittest.TestCase):
@@ -310,16 +458,61 @@ class TestStatus(unittest.TestCase):
         env = Env()
         fo = make(env, Clock())
         st = fo.status()
-        for key in ("enabled", "dry_run", "primary", "secondary", "current", "state",
-                    "fail_count", "ok_count", "fail_threshold", "ok_threshold",
-                    "cooldown", "cooldown_remaining", "in_cooldown", "interval",
-                    "probe", "switching", "last_action", "last_probe", "last_switch"):
+        for key in ("enabled", "dry_run", "primary", "secondary", "candidates",
+                    "current", "state", "fail_count", "ok_count", "fail_threshold",
+                    "ok_threshold", "cooldown", "cooldown_remaining", "in_cooldown",
+                    "interval", "probe", "switching", "last_action", "last_probe",
+                    "last_switch"):
             self.assertIn(key, st)
         self.assertEqual(st["state"], "primary")
         self.assertEqual(st["primary"], "vpn0")
-        self.assertEqual(st["secondary"], "awg1")
+        self.assertEqual(st["secondary"], "vpn1")
+        self.assertEqual([c["name"] for c in st["candidates"]], CANDIDATES)
+        self.assertEqual([c["priority"] for c in st["candidates"]], [0, 1, 2, 3])
         for key in ("ip", "port", "timeout", "tls", "mode"):
             self.assertIn(key, st["probe"])
+
+    def test_status_after_check_reports_candidate_health(self):
+        env = Env()
+        fo = make(env, Clock())
+        env.probe_result["vpn0"] = False
+        fo.check_once()
+        st = fo.status()
+        cands = {c["name"]: c for c in st["candidates"]}
+        self.assertFalse(cands["vpn0"]["healthy"])
+        self.assertEqual(cands["vpn0"]["fail_count"], 1)
+        self.assertTrue(cands["vpn1"]["healthy"])
+        self.assertEqual(cands["vpn1"]["ok_count"], 1)
+        self.assertEqual(st["last_probe"]["interface"], "vpn0")
+        self.assertFalse(st["last_probe"]["ok"])
+
+    def test_state_other_for_fourth_candidate(self):
+        env = Env(current="awg2")
+        fo = make(env, Clock())
+        self.assertEqual(fo.status()["state"], "other")
+
+    def test_compat_primary_secondary_params(self):
+        env = Env()
+        fo = FailoverController(primary="vpn0", secondary="awg1",
+                                prober=env.prober, switch_fn=env.switch,
+                                get_current=env.get, state_get=env.state_get,
+                                state_set=env.state_set, clock=Clock(), mono=Clock(),
+                                interval=10, fail_threshold=2, ok_threshold=3,
+                                cooldown=180, startup_grace=0, logger=QuietLogger())
+        self.assertEqual(fo.candidates, ["vpn0", "awg1"])
+        self.assertEqual(fo.primary, "vpn0")
+        self.assertEqual(fo.secondary, "awg1")
+
+    def test_status_survives_get_current_exception(self):
+        env = Env()
+
+        def broken():
+            raise RuntimeError("no current")
+
+        fo = make(env, Clock(), get_current=broken)
+        st = fo.status()
+        self.assertIsNone(st["current"])
+        self.assertEqual(st["state"], "other")
 
     def test_set_enabled_and_dry_run(self):
         env = Env()

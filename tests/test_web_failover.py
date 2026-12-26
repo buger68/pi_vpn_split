@@ -23,7 +23,7 @@ class FakeFailover:
         self.enabled = True
         self.dry_run = False
         self.check_calls = 0
-        self.check_result = {"action": "primary_ok", "switched": False}
+        self.check_result = {"action": "candidate_ok", "switched": False}
 
     def status(self):
         return {
@@ -141,7 +141,7 @@ class TestFailoverCheckEndpoint(FailoverApiBase):
         data = r.get_json()
         self.assertEqual(data["status"], "ok")
         self.assertTrue(data["result"]["switched"] is False)
-        self.assertEqual(data["result"]["action"], "primary_ok")
+        self.assertEqual(data["result"]["action"], "candidate_ok")
         self.assertEqual(data["state"]["current"], "vpn0")
         self.assertEqual(self.fake.check_calls, 1)
 
@@ -172,7 +172,7 @@ class TestFailoverApiWithRealController(unittest.TestCase):
         self.assertEqual(r.status_code, 200)
         data = r.get_json()
         self.assertEqual(data["primary"], "vpn0")
-        self.assertEqual(data["secondary"], "awg1")
+        self.assertEqual(data["secondary"], "vpn1")
         self.assertEqual(data["current"], "vpn0")
         self.assertEqual(data["state"], "primary")
         # prober здесь — функция-фейк без атрибутов ip/port, но форма ответа полная
@@ -193,9 +193,9 @@ class TestFailoverApiWithRealController(unittest.TestCase):
         r = self.client.post("/api/vpn/failover/check")
         self.assertEqual(r.status_code, 200)
         data = r.get_json()
-        self.assertEqual(data["result"]["action"], "primary_ok")
+        self.assertEqual(data["result"]["action"], "candidate_ok")
         self.assertEqual(data["state"]["fail_count"], 0)
-        self.assertEqual(self.env.probe_calls, ["vpn0"])
+        self.assertEqual(set(self.env.probe_calls), {"vpn0", "vpn1", "awg1", "awg2"})
 
 
 if __name__ == "__main__":

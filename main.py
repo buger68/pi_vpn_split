@@ -16,6 +16,7 @@ import time
 from config import (DNS_PORT, WEB_PORT, WEB_HOST, VPN_INTERFACE, VPN_UPSTREAMS,
                     UPSTREAM_STATE_FILE,
                     FAILOVER_ENABLED, FAILOVER_PRIMARY, FAILOVER_SECONDARY,
+                    FAILOVER_UPSTREAMS,
                     FAILOVER_INTERVAL, FAILOVER_FAIL_THRESHOLD, FAILOVER_OK_THRESHOLD,
                     FAILOVER_COOLDOWN, FAILOVER_PROBE_IP, FAILOVER_PROBE_PORT,
                     FAILOVER_PROBE_TIMEOUT, FAILOVER_PROBE_TLS, FAILOVER_PROBE_MODE,
@@ -178,22 +179,21 @@ def main():
             failover.note_manual_switch(iface)
         return report
 
-    # ---- auto-failover (primary VLESS vpn0 -> secondary AmneziaWG awg1) ----
-    if FAILOVER_PRIMARY == FAILOVER_SECONDARY:
-        print(f"[MAIN] Failover выключен: FAILOVER_PRIMARY == FAILOVER_SECONDARY ({FAILOVER_PRIMARY})")
-    elif FAILOVER_PRIMARY not in VPN_UPSTREAMS:
-        print(f"[MAIN] Failover выключен: {FAILOVER_PRIMARY} нет в VPN_UPSTREAMS "
-              f"({', '.join(VPN_UPSTREAMS)})")
-    elif FAILOVER_SECONDARY not in VPN_UPSTREAMS:
-        print(f"[MAIN] Failover выключен: {FAILOVER_SECONDARY} нет в VPN_UPSTREAMS "
-              f"({', '.join(VPN_UPSTREAMS)})")
+    # ---- auto-failover: пул кандидатов по приоритету (FAILOVER_UPSTREAMS) ----
+    failover_candidates = [c for c in FAILOVER_UPSTREAMS if c in VPN_UPSTREAMS]
+    if not FAILOVER_ENABLED:
+        print("[MAIN] Failover выключен: FAILOVER_ENABLED=0")
+    elif len(failover_candidates) < 2:
+        print(f"[MAIN] Failover выключен: меньше двух кандидатов "
+              f"({failover_candidates}) из VPN_UPSTREAMS ({', '.join(VPN_UPSTREAMS)})")
     else:
         prober = Prober(ip=FAILOVER_PROBE_IP, port=FAILOVER_PROBE_PORT,
                         timeout=FAILOVER_PROBE_TIMEOUT, tls=FAILOVER_PROBE_TLS,
                         mode=FAILOVER_PROBE_MODE)
         failover = FailoverController(
-            primary=FAILOVER_PRIMARY,
-            secondary=FAILOVER_SECONDARY,
+            candidates=failover_candidates,
+            primary=failover_candidates[0],
+            secondary=failover_candidates[1],
             prober=prober,
             switch_fn=switch_upstream,
             get_current=lambda: rm.interface,
@@ -266,12 +266,17 @@ def main():
 
     dns_thread = threading.Thread(target=dns.start, daemon=True)
     dns_thread.start()
-    time.sleep(2)
-    print("[MAIN] Первоначальный ре-резолвинг доменов...")
-    try:
-        dns._refresh_all_managed()
-    except Exception as e:
-        print(f"[MAIN] Ошибка при первом ре-резолвинге: {e}")
+
+    def initial_refresh():
+        # ре-резолвинг 77 доменов может занять минуты — не блокируем старт веб-UI
+        time.sleep(2)
+        print("[MAIN] Первоначальный ре-резолвинг доменов...")
+        try:
+            dns._refresh_all_managed()
+        except Exception as e:
+            print(f"[MAIN] Ошибка при первом ре-резолвинге: {e}")
+
+    threading.Thread(target=initial_refresh, daemon=True, name="initial-refresh").start()
 
     def lan_watchdog():
         """Сторож LAN-форвардинга: `docker`/`nft` перезапуски стирают таблицу filter,
