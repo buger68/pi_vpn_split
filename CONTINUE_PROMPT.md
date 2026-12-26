@@ -10,6 +10,8 @@
 - Деплой шлюза: файлы `failover.py config.py main.py docker-compose.yml upstream-extra.json` → `/home/buger68/dns_vpn_gateway/` (бэкапы `*.bak-20261226`), `docker build -f Dockerfile.incr ...`, recreate; проверить: `/api/vpn/upstreams` показывает 5 интерфейсов, `/api/vpn/failover` — `candidates` из 4.
 - Тесты: **101 passed** (`python3 -m pytest tests -q`), коммиты в `pi_vpn_split` (на main, не запушено): `3d62325`, следующий fix dry-run.
 
+**26.12 ~16:40 MSK — правка приоритета:** выяснилось, что TCP VLESS до 13 тоже флапает под DPI (пробы 1/5 ok, 0.4–4.3 с, потом таймауты), тогда как UDP-пути (`awg1` 5/5 ~18 Мбит/с, `awg2` 5/5) стабильны. Из-за приоритета `vpn1 > awg1` failover уходил на флапающий `vpn1` и рвал связь. Приоритет изменён на **`vpn0 > awg1 > awg2 > vpn1`** (`FAILOVER_UPSTREAMS=vpn0,awg1,awg2,vpn1` в docker-compose, задеплоено, recreate ~6 с) — VLESS-13 теперь последний резерв. Текущее состояние: `current=awg1`, egress `177.3.221.161`, аптайм/маршруты в норме.
+
 **Живые проверки 26.12 ~16:12–16:20 MSK:**
 - Все 4 интерфейса подняты, egress: `vpn0`/`awg1` → `177.3.221.161`, `vpn1`/`awg2` → `13.143.175.34`.
 - `vpn0` в DPI-окне (проба False) → failover сам поднялся с `awg1` на `vpn1` через 3 тика после grace (`upgrade:vpn1`, table 100→vpn1, egress 13.143.175.34).
