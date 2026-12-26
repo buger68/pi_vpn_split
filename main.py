@@ -134,6 +134,9 @@ def main():
             for ip in store.get_domain_ips(domain):
                 ips.add(ip)
         rm.sync_routes(ips)
+        # пересозданный tun удаляет из ядра и default-маршрут в table 100 (он привязан к dev):
+        # без этого маркированный трафик проваливается в main table (egress = домашний WAN)
+        rm.setup_policy_routing()
         rm.setup_nft(rm.interface)
         print(f"[MAIN] Маршруты пере-применены для {rm.interface}: {len(ips)} IP")
         return {"interface": rm.interface, "routes": len(ips)}

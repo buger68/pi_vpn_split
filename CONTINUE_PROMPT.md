@@ -1,5 +1,17 @@
 # CONTINUE_PROMPT — pi_vpn_split (DNS-based VPN split tunnelling)
 
+## 26.12.2026 (вечер): SNI-донор для 177 + фикс resync после рестарта tun
+
+**Проблема:** у 177 inbound Reality был `target=cdn.jsdelivr.net:443`, `serverNames=['cdn.jsdelivr.net']` — с домашнего IP TLS-хендшейк к 177 с этим SNI висел (DPI/ТСПУ), `vpn0` не проходил пробы часами; у 13 `target=www.googletagmanager.com` — позже 13-й IP вообще попал в чёрный список DPI (все SNI таймаутят, UDP awg2 жив).
+
+**Сделано (по мотивам статьи Habr 1021160 — SNI-донор в той же подсети):**
+- RealiTLScanner (локально, т.к. на VPS segfault под Ubuntu 24/26) просканировал /24 вокруг 177 и 13 (+соседние /24). Найден донор для 177: `177.3.221.16` (`audi-quattro.xyz`, SAN `audi-quattro.xyz`, `my.audi-quattro.xyz`, DNS резолвится в тот же /24, TLS1.3+h2, LE).
+- 177: в inbound 1 (in-443-tcp) обновлён `stream_settings.realitySettings`: `target=177.3.221.16:443`, `serverNames=['audi-quattro.xyz','my.audi-quattro.xyz','cdn.jsdelivr.net']` (старый оставлен для совместимости). Бэкап `/root/x-ui.db.bak.sni-<ts>` на 177. Проверено клиентом Xray с домашнего: exit `177.3.221.161`, 204/YouTube, ~12.8 Мбит/с (baseline был ~0.7 МБ/с).
+- Pi: в `/usr/local/etc/xray/vless-tun.json` `realitySettings.serverName: cdn.jsdelivr.net → audi-quattro.xyz` (бэкап `.bak-20261226-sni`), сервис `xray-vless-tun` перезапущен; failover вернулся на `vpn0`; `vpn0` 3.4 МБ/с на Cloudflare, Telegram-прокси egress `177.3.221.161`, ChatGPT/Speedtest через vpn0 отвечают 200.
+- ⚠️ Подписка 3x-ui теперь отдаёт `sni` случайно из `serverNames` (может дать `cdn.jsdelivr.net`); при импорте обновлять; старый SNI пока работает, но новые `audi-quattro.xyz`/`my.audi-quattro.xyz` предпочтительнее.
+- **Фикс бага resync:** при рестарте `xray-vless-tun` ядро удаляет `default dev vpn0` из table 100, а `main.resync_routes()` не восстанавливал default-маршрут (был утечка egress в домашний WAN). Теперь `resync_routes()` вызывает `rm.setup_policy_routing()` (восстанавливает table 100 + mark + MSS). Плюс `ExecStartPost` в юнитах vpn0/vpn1 звал resync через сломанное systemd-экранирование — заменён на `/usr/local/bin/xray-tun-resync.sh <iface>` (лежит в репо `vpn0/xray-tun-resync.sh`, `vpn1/xray-tun-resync.sh`). Проверено: restart `xray-vless-tun` → `POST /api/vpn/resync 200`, table 100 `default dev vpn0`, egress `177.3.221.161`.
+- **Для 13 (vpn1)** донор пока не меняли: его IP сейчас в DPI-блоке (TCP 443 с любого SNI таймаут; UDP 42535 awg2 жив). Кандидат на будущее из скана: `13.143.176.231` (`static01.getsrv.app`, SAN `media01.getsrv.app`, DNS в тот же /24). Проверить/применить, когда окно пройдёт.
+
 ## 26.12.2026: ✅ Мульти-upstream failover (4 кандидата) развёрнут на малинке
 
 **Сделано по плану** `docs/superpowers/plans/2026-12-26-multi-upstream-failover.md` (спек `docs/superpowers/specs/2026-12-24-multi-upstream-failover-design.md`):
