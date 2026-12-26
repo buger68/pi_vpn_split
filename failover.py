@@ -463,12 +463,20 @@ class FailoverController:
                 self._last_action = "candidate_fail"
             return {"action": "candidate_fail", "fail_count": fail_count, "switched": False}
 
+        with self._lock:
+            dry_run = self.dry_run
         target = next((n for n in self.candidates if n != current and results.get(n)), None)
         recovered_current = False
-        if target is None:
+        if target is None and not dry_run:
             target = self._recover_candidate(current)
             recovered_current = target == current
         if target is None:
+            if dry_run:
+                with self._lock:
+                    self._last_action = "dry_run"
+                    self._reset_counters()
+                self.logger.info("dry-run: все кандидаты недоступны — переключаться не на кого")
+                return {"action": "dry_run", "switched": False, "would_switch": False}
             self.logger.warning("все кандидаты недоступны — остаёмся на %s", current)
             with self._lock:
                 self._last_action = "all_down"
@@ -479,8 +487,6 @@ class FailoverController:
                 self._last_action = "candidate_ok"
             return {"action": "candidate_ok", "switched": False}
 
-        with self._lock:
-            dry_run = self.dry_run
         if dry_run:
             return self._do_switch(target, "dry_run")
         return self._do_switch(target, f"failover:{target}", log_verb="переключено на")

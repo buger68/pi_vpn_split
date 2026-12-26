@@ -354,6 +354,18 @@ class TestStartRecovery(unittest.TestCase):
             res = fo.check_once()
         self.assertEqual(res["action"], "all_down")
 
+    def test_dry_run_all_down_does_not_call_start_iface(self):
+        env = Env()
+        env.probe_result = {name: False for name in CANDIDATES}
+        fo = make(env, Clock(), dry_run=True)
+        res = None
+        for _ in range(2):
+            res = fo.check_once()
+        self.assertEqual(res["action"], "dry_run")
+        self.assertFalse(res.get("would_switch"))
+        self.assertEqual(env.start_calls, [])
+        self.assertEqual(env.switch_calls, [])
+
     def test_prepare_exception_does_not_crash(self):
         env = Env()
         env.probe_result["vpn0"] = False
